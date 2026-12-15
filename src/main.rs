@@ -6,8 +6,11 @@ use data::dax::{
     add_calculated_column, dax_function_hints, eval_calculated_table, parse_dax, split_assignment,
     Measure,
 };
+use data::import::{load_json, SourceSpec};
 use data::query::Query;
-use data::table::{unique_name, Table};
+use data::table::{unique_name, Cardinality, Column, Relationship, Table};
+use data::transform::{append_tables, initial_steps, merge_tables, JoinKind};
+use data::value::{parse_date, parse_datetime, DataType, Value};
 use eframe::egui;
 use pbix::{
     AggFunc, DataTable, PbixDocument, ReportPage, VisualBindings, VisualContainer, VisualFormat,
@@ -43,6 +46,8 @@ enum RecentKind {
     Pbix,
     Csv,
     Excel,
+    Json,
+    Project,
 }
 
 impl RecentKind {
@@ -51,6 +56,8 @@ impl RecentKind {
             RecentKind::Pbix => "pbix",
             RecentKind::Csv => "csv",
             RecentKind::Excel => "excel",
+            RecentKind::Json => "json",
+            RecentKind::Project => "project",
         }
     }
 
@@ -58,6 +65,8 @@ impl RecentKind {
         match s {
             "csv" => RecentKind::Csv,
             "excel" => RecentKind::Excel,
+            "json" => RecentKind::Json,
+            "project" => RecentKind::Project,
             _ => RecentKind::Pbix,
         }
     }
@@ -67,6 +76,8 @@ impl RecentKind {
             RecentKind::Pbix => "📊",
             RecentKind::Csv => "📄",
             RecentKind::Excel => "📗",
+            RecentKind::Json => "🧾",
+            RecentKind::Project => "💼",
         }
     }
 }
@@ -201,6 +212,23 @@ struct DaxModal {
     error: Option<String>,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum CombineMode {
+    Merge,
+    Append,
+}
+
+struct CombineModal {
+    mode: CombineMode,
+    left_table: String,
+    right_table: String,
+    left_col: String,
+    right_col: String,
+    join_kind: JoinKind,
+    new_name: String,
+    error: Option<String>,
+}
+
 struct PowerDataApp {
     doc: PbixDocument,
     view_mode: ViewMode,
@@ -219,6 +247,7 @@ struct PowerDataApp {
     active_filters: ActiveFilters,
     renaming_page: Option<(usize, String)>,
     dax_modal: Option<DaxModal>,
+    combine_modal: Option<CombineModal>,
     settings: AppSettings,
     theme_applied: Option<ThemeMode>,
     show_start_screen: bool,
@@ -259,6 +288,7 @@ impl PowerDataApp {
             active_filters: ActiveFilters::new(),
             renaming_page: None,
             dax_modal: None,
+            combine_modal: None,
             settings,
             theme_applied: None,
             show_start_screen,
@@ -363,6 +393,404 @@ impl PowerDataApp {
         {
             self.open_excel_path(path);
         }
+    }
+
+    fn open_json_path(&mut self, path: std::path::PathBuf) {
+        match load_json(&path) {
+            Ok(base) => {
+                let steps = initial_steps(&base, false);
+                let q = Query::new(base.name.clone(), SourceSpec::Json { path: path.clone() }, base, steps);
+                self.add_queries(vec![q], true);
+                self.status_error = None;
+                self.show_start_screen = false;
+                self.settings.push_recent(path, RecentKind::Json);
+            }
+            Err(err) => self.status_error = Some(err),
+        }
+    }
+
+    fn open_json_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        {
+            self.open_json_path(path);
+        }
+    }
+
+    fn save_project_dialog(&mut self) {
+        let default_name = if self.doc.file_name.ends_with(".pdata") {
+            self.doc.file_name.clone()
+        } else {
+            let stem = self
+                .doc
+                .file_name
+                .strip_suffix(".pbix")
+                .or_else(|| self.doc.file_name.strip_suffix(".pbit"))
+                .unwrap_or(&self.doc.file_name);
+            format!("{stem}.pdata")
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter("Proyecto PowerData", &["pdata"])
+            .save_file()
+        {
+            match self.serialize_project_json().and_then(|json| {
+                std::fs::write(&path, json)
+                    .map_err(|e| format!("No se pudo guardar el proyecto: {e}"))
+            }) {
+                Ok(()) => {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        self.doc.file_name = name.to_string();
+                    }
+                    self.status_error = None;
+                    self.settings.push_recent(path, RecentKind::Project);
+                }
+                Err(err) => self.status_error = Some(err),
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Proyecto PowerData", &["pdata"])
+            .pick_file()
+        {
+            self.load_project_path(&path);
+        }
+    }
+
+    fn load_project_path(&mut self, path: &std::path::Path) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            self.status_error = Some("No se pudo leer el archivo .pdata".into());
+            return;
+        };
+        match self.deserialize_project_json(&text) {
+            Ok(()) => {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    self.doc.file_name = name.to_string();
+                }
+                self.status_error = None;
+                self.show_start_screen = false;
+                self.settings
+                    .push_recent(path.to_path_buf(), RecentKind::Project);
+            }
+            Err(err) => self.status_error = Some(err),
+        }
+    }
+
+    fn serialize_project_json(&self) -> Result<String, String> {
+        let pages: Vec<serde_json::Value> = self
+            .doc
+            .pages
+            .iter()
+            .map(|p| {
+                let visuals: Vec<serde_json::Value> = p
+                    .visuals
+                    .iter()
+                    .map(|v| {
+                        let y_axis: Vec<serde_json::Value> = v
+                            .bindings
+                            .y_axis
+                            .iter()
+                            .map(|(q, a)| serde_json::json!({ "field": q, "agg": agg_to_str(*a) }))
+                            .collect();
+                        serde_json::json!({
+                            "id": v.id,
+                            "visual_type": v.visual_type,
+                            "title": v.title,
+                            "x": v.x,
+                            "y": v.y,
+                            "width": v.width,
+                            "height": v.height,
+                            "bindings": {
+                                "x_axis": v.bindings.x_axis,
+                                "y_axis": y_axis,
+                                "legend": v.bindings.legend,
+                                "rows": v.bindings.rows,
+                                "columns": v.bindings.columns,
+                            },
+                            "format": {
+                                "show_title": v.format.show_title,
+                                "show_labels": v.format.show_labels,
+                                "accent_color": v.format.accent_color,
+                            }
+                        })
+                    })
+                    .collect();
+                serde_json::json!({
+                    "name": p.name,
+                    "display_name": p.display_name,
+                    "width": p.width,
+                    "height": p.height,
+                    "visuals": visuals,
+                })
+            })
+            .collect();
+
+        let tables: Vec<serde_json::Value> = self
+            .loaded_tables
+            .iter()
+            .map(|t| {
+                let cols: Vec<serde_json::Value> = t
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        let vals: Vec<serde_json::Value> =
+                            c.values.iter().map(encode_value_json).collect();
+                        serde_json::json!({
+                            "name": c.name,
+                            "dtype": dtype_to_str(c.dtype),
+                            "values": vals,
+                        })
+                    })
+                    .collect();
+                serde_json::json!({ "name": t.name, "columns": cols })
+            })
+            .collect();
+
+        let measures: Vec<serde_json::Value> = self
+            .measures
+            .iter()
+            .map(|m| {
+                serde_json::json!({
+                    "table": m.table,
+                    "name": m.name,
+                    "expression": m.expression,
+                })
+            })
+            .collect();
+
+        let rels: Vec<serde_json::Value> = self
+            .model_state
+            .relationships
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "from_table": r.from_table,
+                    "from_col": r.from_col,
+                    "to_table": r.to_table,
+                    "to_col": r.to_col,
+                    "cardinality": match r.cardinality {
+                        Cardinality::ManyToOne => "m2o",
+                        Cardinality::OneToOne => "o2o",
+                        Cardinality::OneToMany => "o2m",
+                    }
+                })
+            })
+            .collect();
+
+        let root = serde_json::json!({
+            "version": 1,
+            "file_name": self.doc.file_name,
+            "pages": pages,
+            "tables": tables,
+            "measures": measures,
+            "relationships": rels,
+        });
+        serde_json::to_string_pretty(&root).map_err(|e| format!("Error al serializar: {e}"))
+    }
+
+    fn deserialize_project_json(&mut self, text: &str) -> Result<(), String> {
+        let root: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("Archivo .pdata inválido: {e}"))?;
+        let file_name = root
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Proyecto.pdata")
+            .to_string();
+
+        let mut pages = Vec::new();
+        if let Some(arr) = root.get("pages").and_then(|v| v.as_array()) {
+            for p in arr {
+                let mut visuals = Vec::new();
+                if let Some(vs) = p.get("visuals").and_then(|v| v.as_array()) {
+                    for v in vs {
+                        let b = v.get("bindings");
+                        let y_axis = b
+                            .and_then(|b| b.get("y_axis"))
+                            .and_then(|y| y.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| {
+                                        let f = item.get("field")?.as_str()?.to_string();
+                                        let a = item
+                                            .get("agg")
+                                            .and_then(|s| s.as_str())
+                                            .map(str_to_agg)
+                                            .unwrap_or(AggFunc::Sum);
+                                        Some((f, a))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let fmt = v.get("format");
+                        let accent = fmt
+                            .and_then(|f| f.get("accent_color"))
+                            .and_then(|c| c.as_array())
+                            .and_then(|a| {
+                                if a.len() == 3 {
+                                    Some([
+                                        a[0].as_u64()? as u8,
+                                        a[1].as_u64()? as u8,
+                                        a[2].as_u64()? as u8,
+                                    ])
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or([17, 141, 255]);
+                        visuals.push(VisualContainer {
+                            id: v.get("id").and_then(|x| x.as_str()).unwrap_or("v").to_string(),
+                            visual_type: v
+                                .get("visual_type")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("card")
+                                .to_string(),
+                            title: v.get("title").and_then(|x| x.as_str()).map(String::from),
+                            x: v.get("x").and_then(|x| x.as_f64()).unwrap_or(40.0) as f32,
+                            y: v.get("y").and_then(|x| x.as_f64()).unwrap_or(40.0) as f32,
+                            width: v.get("width").and_then(|x| x.as_f64()).unwrap_or(320.0) as f32,
+                            height: v.get("height").and_then(|x| x.as_f64()).unwrap_or(200.0) as f32,
+                            fields: Vec::new(),
+                            bindings: VisualBindings {
+                                x_axis: b
+                                    .and_then(|b| b.get("x_axis"))
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from),
+                                y_axis,
+                                legend: b
+                                    .and_then(|b| b.get("legend"))
+                                    .and_then(|x| x.as_str())
+                                    .map(String::from),
+                                rows: str_array(b.and_then(|b| b.get("rows"))),
+                                columns: str_array(b.and_then(|b| b.get("columns"))),
+                            },
+                            format: VisualFormat {
+                                show_title: fmt
+                                    .and_then(|f| f.get("show_title"))
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(true),
+                                show_labels: fmt
+                                    .and_then(|f| f.get("show_labels"))
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(true),
+                                accent_color: accent,
+                            },
+                        });
+                    }
+                }
+                pages.push(ReportPage {
+                    name: p
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("ReportSection1")
+                        .to_string(),
+                    display_name: p
+                        .get("display_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("Página 1")
+                        .to_string(),
+                    width: p.get("width").and_then(|x| x.as_f64()).unwrap_or(1280.0) as f32,
+                    height: p.get("height").and_then(|x| x.as_f64()).unwrap_or(720.0) as f32,
+                    visuals,
+                });
+            }
+        }
+        if pages.is_empty() {
+            pages.push(ReportPage {
+                name: "ReportSection1".into(),
+                display_name: "Página 1".into(),
+                width: 1280.0,
+                height: 720.0,
+                visuals: Vec::new(),
+            });
+        }
+
+        let mut loaded = Vec::new();
+        if let Some(t_arr) = root.get("tables").and_then(|v| v.as_array()) {
+            for t in t_arr {
+                let tname = t.get("name").and_then(|x| x.as_str()).unwrap_or("Tabla");
+                let mut cols = Vec::new();
+                if let Some(c_arr) = t.get("columns").and_then(|v| v.as_array()) {
+                    for c in c_arr {
+                        let cname = c.get("name").and_then(|x| x.as_str()).unwrap_or("Col");
+                        let dtype = c
+                            .get("dtype")
+                            .and_then(|x| x.as_str())
+                            .map(str_to_dtype)
+                            .unwrap_or(DataType::Text);
+                        let vals = c
+                            .get("values")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| arr.iter().map(decode_value_json).collect())
+                            .unwrap_or_default();
+                        cols.push(Column::new(cname, dtype, vals));
+                    }
+                }
+                loaded.push(Table::new(tname, cols));
+            }
+        }
+
+        let mut measures = Vec::new();
+        if let Some(m_arr) = root.get("measures").and_then(|v| v.as_array()) {
+            for m in m_arr {
+                if let (Some(t), Some(n), Some(e)) = (
+                    m.get("table").and_then(|x| x.as_str()),
+                    m.get("name").and_then(|x| x.as_str()),
+                    m.get("expression").and_then(|x| x.as_str()),
+                ) {
+                    measures.push(Measure {
+                        table: t.to_string(),
+                        name: n.to_string(),
+                        expression: e.to_string(),
+                    });
+                }
+            }
+        }
+
+        let mut relationships = Vec::new();
+        if let Some(r_arr) = root.get("relationships").and_then(|v| v.as_array()) {
+            for r in r_arr {
+                if let (Some(ft), Some(fc), Some(tt), Some(tc)) = (
+                    r.get("from_table").and_then(|x| x.as_str()),
+                    r.get("from_col").and_then(|x| x.as_str()),
+                    r.get("to_table").and_then(|x| x.as_str()),
+                    r.get("to_col").and_then(|x| x.as_str()),
+                ) {
+                    let card = match r.get("cardinality").and_then(|x| x.as_str()) {
+                        Some("o2o") => Cardinality::OneToOne,
+                        Some("o2m") => Cardinality::OneToMany,
+                        _ => Cardinality::ManyToOne,
+                    };
+                    relationships.push(Relationship {
+                        from_table: ft.to_string(),
+                        from_col: fc.to_string(),
+                        to_table: tt.to_string(),
+                        to_col: tc.to_string(),
+                        cardinality: card,
+                    });
+                }
+            }
+        }
+
+        self.doc = PbixDocument {
+            file_name,
+            pages,
+            tables: Vec::new(),
+            entries: Vec::new(),
+            warnings: Vec::new(),
+        };
+        self.queries.clear();
+        self.dax_tables = loaded;
+        self.apply_queries();
+        self.measures = measures;
+        self.model_state = ModelDiagramState::default();
+        self.model_state.relationships = relationships;
+        self.active_page = 0;
+        self.selected_visual = None;
+        self.active_filters.clear();
+        Ok(())
     }
 
     fn export_table_csv_dialog(&mut self, table_idx: usize) {
@@ -508,8 +936,23 @@ impl eframe::App for PowerDataApp {
                         self.show_start_screen = true;
                     }
 
-                    if ui.button("📂 Abrir .pbix").clicked() {
-                        self.open_pbix_dialog();
+                    ui.menu_button("📂 Abrir", |ui| {
+                        if ui.button("💼 Proyecto PowerData (.pdata)...").clicked() {
+                            ui.close_menu();
+                            self.open_project_dialog();
+                        }
+                        if ui.button("📊 Archivo Power BI (.pbix / .pbit)...").clicked() {
+                            ui.close_menu();
+                            self.open_pbix_dialog();
+                        }
+                    });
+
+                    if ui
+                        .button("💾 Guardar")
+                        .on_hover_text("Guardar proyecto (.pdata)")
+                        .clicked()
+                    {
+                        self.save_project_dialog();
                     }
 
                     ui.menu_button("📥 Obtener datos", |ui| {
@@ -521,12 +964,40 @@ impl eframe::App for PowerDataApp {
                             ui.close_menu();
                             self.open_excel_dialog();
                         }
+                        if ui.button("🧾 Archivo JSON...").clicked() {
+                            ui.close_menu();
+                            self.open_json_dialog();
+                        }
                         ui.separator();
                         if ui.button("📝 Especificar datos (Pegar)...").clicked() {
                             ui.close_menu();
                             self.import_dialog = Some(ImportDialog::open_manual());
                         }
                     });
+
+                    if ui
+                        .add_enabled(
+                            self.loaded_tables.len() >= 2,
+                            egui::Button::new("🔗 Combinar"),
+                        )
+                        .on_hover_text("Combinar (JOIN) o Anexar (UNION) tablas")
+                        .clicked()
+                    {
+                        let t0 = self.loaded_tables[0].name.clone();
+                        let t1 = self.loaded_tables[1].name.clone();
+                        let c0 = self.first_col_of(&t0);
+                        let c1 = self.first_col_of(&t1);
+                        self.combine_modal = Some(CombineModal {
+                            mode: CombineMode::Merge,
+                            left_table: t0,
+                            right_table: t1,
+                            left_col: c0,
+                            right_col: c1,
+                            join_kind: JoinKind::LeftOuter,
+                            new_name: "TablaCombinada".into(),
+                            error: None,
+                        });
+                    }
 
                     if ui
                         .add_enabled(
@@ -913,6 +1384,9 @@ impl eframe::App for PowerDataApp {
         // Modal DAX editor (if active)
         self.show_dax_modal(ctx);
 
+        // Modal Combine / Merge / Append (if active)
+        self.show_combine_modal(ctx);
+
         // Modal Settings (if active)
         self.show_settings_modal(ctx);
     }
@@ -995,6 +1469,13 @@ impl PowerDataApp {
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
+                                .add_sized(btn_size, egui::Button::new("💼  Abrir proyecto (.pdata)..."))
+                                .clicked()
+                            {
+                                self.open_project_dialog();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
                                 .add_sized(btn_size, egui::Button::new("📂  Abrir archivo .pbix / .pbit..."))
                                 .clicked()
                             {
@@ -1013,6 +1494,13 @@ impl PowerDataApp {
                                 .clicked()
                             {
                                 self.open_excel_dialog();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("🧾  Importar archivo JSON..."))
+                                .clicked()
+                            {
+                                self.open_json_dialog();
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
@@ -1077,6 +1565,8 @@ impl PowerDataApp {
                                         RecentKind::Pbix => self.load_pbix_path(&item.path),
                                         RecentKind::Csv => self.open_csv_path(item.path),
                                         RecentKind::Excel => self.open_excel_path(item.path),
+                                        RecentKind::Json => self.open_json_path(item.path),
+                                        RecentKind::Project => self.load_project_path(&item.path),
                                     }
                                 }
                             }
@@ -1146,6 +1636,159 @@ impl PowerDataApp {
             });
         if !open {
             self.show_settings_modal = false;
+        }
+    }
+
+    fn show_combine_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.combine_modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let table_names: Vec<String> = self.loaded_tables.iter().map(|t| t.name.clone()).collect();
+        let table_cols: std::collections::HashMap<String, Vec<String>> = self
+            .loaded_tables
+            .iter()
+            .map(|t| (t.name.clone(), t.column_names()))
+            .collect();
+        let cols_of = |tname: &str| -> Vec<String> {
+            table_cols.get(tname).cloned().unwrap_or_default()
+        };
+
+        egui::Window::new("🔗 Combinar o Anexar consultas")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut modal.mode, CombineMode::Merge, "🔗 Combinar (JOIN)");
+                    ui.radio_value(&mut modal.mode, CombineMode::Append, "📚 Anexar (UNION)");
+                });
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label("Tabla 1:");
+                    egui::ComboBox::from_id_salt("comb_t1")
+                        .selected_text(&modal.left_table)
+                        .show_ui(ui, |ui| {
+                            for n in &table_names {
+                                if ui.selectable_value(&mut modal.left_table, n.clone(), n).changed() {
+                                    modal.left_col = cols_of(n).first().cloned().unwrap_or_default();
+                                }
+                            }
+                        });
+                    if modal.mode == CombineMode::Merge {
+                        ui.label("Columna:");
+                        egui::ComboBox::from_id_salt("comb_c1")
+                            .selected_text(&modal.left_col)
+                            .show_ui(ui, |ui| {
+                                for c in cols_of(&modal.left_table) {
+                                    ui.selectable_value(&mut modal.left_col, c.clone(), c);
+                                }
+                            });
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Tabla 2:");
+                    egui::ComboBox::from_id_salt("comb_t2")
+                        .selected_text(&modal.right_table)
+                        .show_ui(ui, |ui| {
+                            for n in &table_names {
+                                if ui.selectable_value(&mut modal.right_table, n.clone(), n).changed() {
+                                    modal.right_col = cols_of(n).first().cloned().unwrap_or_default();
+                                }
+                            }
+                        });
+                    if modal.mode == CombineMode::Merge {
+                        ui.label("Columna:");
+                        egui::ComboBox::from_id_salt("comb_c2")
+                            .selected_text(&modal.right_col)
+                            .show_ui(ui, |ui| {
+                                for c in cols_of(&modal.right_table) {
+                                    ui.selectable_value(&mut modal.right_col, c.clone(), c);
+                                }
+                            });
+                    }
+                });
+
+                if modal.mode == CombineMode::Merge {
+                    ui.horizontal(|ui| {
+                        ui.label("Tipo de unión:");
+                        egui::ComboBox::from_id_salt("comb_join")
+                            .selected_text(modal.join_kind.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut modal.join_kind,
+                                    JoinKind::LeftOuter,
+                                    JoinKind::LeftOuter.label(),
+                                );
+                                ui.selectable_value(
+                                    &mut modal.join_kind,
+                                    JoinKind::Inner,
+                                    JoinKind::Inner.label(),
+                                );
+                            });
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Nombre resultado:");
+                    ui.text_edit_singleline(&mut modal.new_name);
+                });
+
+                if let Some(err) = &modal.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("✔ Crear tabla").clicked() {
+                        let name = if modal.new_name.trim().is_empty() {
+                            "TablaCombinada".to_string()
+                        } else {
+                            modal.new_name.trim().to_string()
+                        };
+                        let t1 = self.loaded_tables.iter().find(|t| t.name == modal.left_table);
+                        let t2 = self.loaded_tables.iter().find(|t| t.name == modal.right_table);
+                        match (t1, t2) {
+                            (Some(l), Some(r)) => {
+                                let res = match modal.mode {
+                                    CombineMode::Merge => merge_tables(
+                                        l,
+                                        r,
+                                        &modal.left_col,
+                                        &modal.right_col,
+                                        modal.join_kind,
+                                        &name,
+                                    ),
+                                    CombineMode::Append => Ok(append_tables(l, r, &name)),
+                                };
+                                match res {
+                                    Ok(new_t) => {
+                                        self.dax_tables.push(new_t);
+                                        self.apply_queries();
+                                        if !self.loaded_tables.is_empty() {
+                                            self.active_data_table = self.loaded_tables.len() - 1;
+                                            self.view_mode = ViewMode::Data;
+                                        }
+                                        keep_open = false;
+                                    }
+                                    Err(e) => modal.error = Some(e),
+                                }
+                            }
+                            _ => modal.error = Some("Selecciona dos tablas válidas".into()),
+                        }
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.combine_modal = Some(modal);
         }
     }
 }
@@ -1457,6 +2100,7 @@ impl PowerDataApp {
                 scale,
                 &self.loaded_tables,
                 &self.measures,
+                &self.model_state.relationships,
                 &mut self.active_filters,
             );
         }
@@ -1720,6 +2364,7 @@ impl PowerDataApp {
                                         t,
                                         &snapshot,
                                         &self.measures,
+                                        &self.model_state.relationships,
                                         &modal.formula,
                                     ) {
                                         Ok(_) => {
@@ -1737,6 +2382,7 @@ impl PowerDataApp {
                                 match eval_calculated_table(
                                     &self.loaded_tables,
                                     &self.measures,
+                                    &self.model_state.relationships,
                                     &modal.formula,
                                 ) {
                                     Ok(new_table) => {
@@ -1848,4 +2494,99 @@ fn role_multi_picker(
     if let Some(i) = remove_idx {
         slots.remove(i);
     }
+}
+
+fn agg_to_str(a: AggFunc) -> &'static str {
+    match a {
+        AggFunc::Sum => "sum",
+        AggFunc::Average => "avg",
+        AggFunc::Count => "count",
+        AggFunc::Min => "min",
+        AggFunc::Max => "max",
+    }
+}
+
+fn str_to_agg(s: &str) -> AggFunc {
+    match s {
+        "avg" => AggFunc::Average,
+        "count" => AggFunc::Count,
+        "min" => AggFunc::Min,
+        "max" => AggFunc::Max,
+        _ => AggFunc::Sum,
+    }
+}
+
+fn dtype_to_str(d: DataType) -> &'static str {
+    match d {
+        DataType::Any => "any",
+        DataType::Text => "text",
+        DataType::Integer => "int",
+        DataType::Decimal => "dec",
+        DataType::Boolean => "bool",
+        DataType::Date => "date",
+        DataType::DateTime => "dt",
+    }
+}
+
+fn str_to_dtype(s: &str) -> DataType {
+    match s {
+        "any" => DataType::Any,
+        "int" => DataType::Integer,
+        "dec" => DataType::Decimal,
+        "bool" => DataType::Boolean,
+        "date" => DataType::Date,
+        "dt" => DataType::DateTime,
+        _ => DataType::Text,
+    }
+}
+
+fn encode_value_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Null => serde_json::Value::Null,
+        Value::Int(i) => serde_json::json!({ "t": "i", "v": i }),
+        Value::Float(f) => serde_json::json!({ "t": "f", "v": f }),
+        Value::Bool(b) => serde_json::json!({ "t": "b", "v": b }),
+        Value::Text(s) => serde_json::json!({ "t": "s", "v": s.as_ref() }),
+        Value::Date(d) => serde_json::json!({ "t": "d", "v": d.format("%Y-%m-%d").to_string() }),
+        Value::DateTime(dt) => {
+            serde_json::json!({ "t": "dt", "v": dt.format("%Y-%m-%d %H:%M:%S").to_string() })
+        }
+        Value::Error(e) => serde_json::json!({ "t": "e", "v": e.as_ref() }),
+    }
+}
+
+fn decode_value_json(v: &serde_json::Value) -> Value {
+    if v.is_null() {
+        return Value::Null;
+    }
+    let Some(t) = v.get("t").and_then(|x| x.as_str()) else {
+        return Value::Null;
+    };
+    let val = v.get("v");
+    match t {
+        "i" => val.and_then(|x| x.as_i64()).map_or(Value::Null, Value::Int),
+        "f" => val.and_then(|x| x.as_f64()).map_or(Value::Null, Value::Float),
+        "b" => val.and_then(|x| x.as_bool()).map_or(Value::Null, Value::Bool),
+        "s" => val.and_then(|x| x.as_str()).map_or(Value::Null, Value::text),
+        "d" => val
+            .and_then(|x| x.as_str())
+            .and_then(parse_date)
+            .map_or(Value::Null, Value::Date),
+        "dt" => val
+            .and_then(|x| x.as_str())
+            .and_then(parse_datetime)
+            .map_or(Value::Null, Value::DateTime),
+        "e" => val.and_then(|x| x.as_str()).map_or(Value::Null, Value::error),
+        _ => Value::Null,
+    }
+}
+
+fn str_array(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
 }

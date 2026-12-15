@@ -1,7 +1,7 @@
 //! Data sources: delimited text (CSV/TSV), Excel workbooks and pasted data.
 
-use super::table::Table;
-use super::value::{is_midnight, parse_datetime, Value};
+use super::table::{Column, Table};
+use super::value::{is_midnight, parse_datetime, DataType, Value};
 use calamine::{open_workbook_auto, Data, Reader};
 use encoding_rs::{UTF_16LE, UTF_8, WINDOWS_1252};
 use std::path::{Path, PathBuf};
@@ -95,6 +95,7 @@ impl Default for CsvOptions {
 pub enum SourceSpec {
     Csv { path: PathBuf, options: CsvOptions },
     Excel { path: PathBuf, sheet: String },
+    Json { path: PathBuf },
     Manual { text: String },
 }
 
@@ -103,6 +104,7 @@ impl SourceSpec {
         match self {
             SourceSpec::Csv { path, options } => load_csv(path, options),
             SourceSpec::Excel { path, sheet } => load_excel_sheet(path, sheet),
+            SourceSpec::Json { path } => load_json(path),
             SourceSpec::Manual { text } => Ok(parse_pasted_text(text, "Tabla")),
         }
     }
@@ -125,6 +127,10 @@ impl SourceSpec {
                 "= Excel.Workbook(File.Contents(\"{}\"), null, true){{[Item=\"{}\",Kind=\"Sheet\"]}}[Data]",
                 path.display(),
                 sheet
+            ),
+            SourceSpec::Json { path } => format!(
+                "= Json.Document(File.Contents(\"{}\"))",
+                path.display()
             ),
             SourceSpec::Manual { .. } => "= Table.FromRows(Json.Document(...))".to_string(),
         }
@@ -270,6 +276,69 @@ pub fn parse_pasted_text(text: &str, name: &str) -> Table {
     Table::from_rows(name, rows)
 }
 
+pub fn load_json(path: &Path) -> Result<Table, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("No se pudo leer el JSON: {e}"))?;
+    json_from_bytes(&bytes, &file_stem(path))
+}
+
+pub fn json_from_bytes(bytes: &[u8], name: &str) -> Result<Table, String> {
+    let root: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("JSON inválido: {e}"))?;
+    let items: &[serde_json::Value] = match &root {
+        serde_json::Value::Array(arr) => arr.as_slice(),
+        serde_json::Value::Object(map) => map
+            .values()
+            .find_map(|v| v.as_array().map(|a| a.as_slice()))
+            .ok_or("El JSON debe ser un arreglo de objetos o contener un arreglo")?,
+        _ => return Err("El JSON debe ser un arreglo de objetos".into()),
+    };
+
+    let mut col_names: Vec<String> = Vec::new();
+    for item in items {
+        if let Some(obj) = item.as_object() {
+            for k in obj.keys() {
+                if !col_names.contains(k) {
+                    col_names.push(k.clone());
+                }
+            }
+        }
+    }
+    if col_names.is_empty() {
+        return Err("No se encontraron objetos con propiedades en el JSON".into());
+    }
+
+    let mut cols: Vec<Column> = col_names
+        .iter()
+        .map(|k| Column::new(k.clone(), DataType::Any, Vec::with_capacity(items.len())))
+        .collect();
+
+    for item in items {
+        let obj = item.as_object();
+        for (ci, key) in col_names.iter().enumerate() {
+            let val = match obj.and_then(|o| o.get(key)) {
+                None | Some(serde_json::Value::Null) => Value::Null,
+                Some(serde_json::Value::Bool(b)) => Value::Bool(*b),
+                Some(serde_json::Value::Number(n)) => {
+                    if let Some(i) = n.as_i64() {
+                        Value::Int(i)
+                    } else if let Some(f) = n.as_f64() {
+                        Value::Float(f)
+                    } else {
+                        Value::text(n.to_string())
+                    }
+                }
+                Some(serde_json::Value::String(s)) => Value::from_raw(s),
+                Some(other) => Value::text(other.to_string()),
+            };
+            cols[ci].values.push(val);
+        }
+    }
+    for col in &mut cols {
+        col.dtype = super::value::native_type(col.values.iter());
+    }
+    Ok(Table::new(name, cols))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +408,15 @@ mod tests {
         assert_eq!(result.columns[2].values[1], Value::Int(24));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parses_json_array_of_objects() {
+        let json = br#"[{"id": 1, "nombre": "Ana", "activo": true}, {"id": 2, "nombre": "Luis"}]"#;
+        let t = json_from_bytes(json, "Usuarios").unwrap();
+        assert_eq!(t.row_count(), 2);
+        assert_eq!(t.column_names(), vec!["activo", "id", "nombre"]);
+        assert_eq!(t.columns[1].values[0], Value::Int(1));
+        assert_eq!(t.columns[0].values[1], Value::Null);
     }
 }

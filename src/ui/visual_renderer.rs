@@ -3,7 +3,7 @@
 //! or clean previews for `.pbix` metadata-only reports.
 
 use crate::data::dax::{eval_dax, parse_dax, DaxContext, Measure};
-use crate::data::table::Table;
+use crate::data::table::{Relationship, Table};
 use crate::data::value::{format_float, Value};
 use crate::pbix::{AggFunc, VisualContainer};
 use eframe::egui;
@@ -53,6 +53,7 @@ pub fn draw_visual(
     scale: f32,
     loaded_tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &mut ActiveFilters,
 ) {
     // Card background & border
@@ -102,27 +103,27 @@ pub fn draw_visual(
     );
 
     match visual.visual_type.as_str() {
-        "card" => draw_card(painter, body, visual, scale, loaded_tables, measures, filters, accent),
-        "multiRowCard" => draw_multi_card(painter, body, visual, scale, loaded_tables, filters, accent),
+        "card" => draw_card(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
+        "multiRowCard" => draw_multi_card(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
         "clusteredColumnChart" | "columnChart" => {
-            draw_column_chart(painter, body, visual, scale, loaded_tables, measures, filters, accent);
+            draw_column_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
         }
         "barChart" | "clusteredBarChart" => {
-            draw_bar_chart(painter, body, visual, scale, loaded_tables, measures, filters, accent);
+            draw_bar_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
         }
         "lineChart" | "areaChart" => {
             let filled = visual.visual_type == "areaChart";
-            draw_line_chart(painter, body, visual, scale, loaded_tables, measures, filters, accent, filled);
+            draw_line_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent, filled);
         }
         "pieChart" | "donutChart" => {
             let donut = visual.visual_type == "donutChart";
-            draw_pie_chart(painter, body, visual, scale, loaded_tables, measures, filters, donut);
+            draw_pie_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, donut);
         }
-        "gauge" => draw_gauge(painter, body, visual, scale, loaded_tables, filters, accent),
-        "scatterChart" => draw_scatter(painter, body, visual, scale, loaded_tables, filters, accent),
-        "tableEx" | "matrix" => draw_table(painter, body, visual, scale, loaded_tables, filters),
+        "gauge" => draw_gauge(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
+        "scatterChart" => draw_scatter(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
+        "tableEx" | "matrix" => draw_table(painter, body, visual, scale, loaded_tables, relationships, filters),
         "slicer" => draw_slicer(ui, painter, body, visual, scale, loaded_tables, filters, accent),
-        "filledMap" | "map" => draw_map(painter, body, visual, scale, loaded_tables, measures, filters, accent),
+        "filledMap" | "map" => draw_map(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
         _ => {
             let summary = if visual.fields.is_empty() {
                 "Sin campos".to_string()
@@ -151,7 +152,7 @@ fn resolve_col<'a>(tables: &'a [Table], qref: &str) -> Option<(&'a Table, usize)
     Some((t, ci))
 }
 
-fn filtered_row_indices(table: &Table, filters: &ActiveFilters) -> Vec<usize> {
+fn direct_filtered_rows(table: &Table, filters: &ActiveFilters) -> Vec<usize> {
     let mut active_cols: Vec<(usize, &HashSet<String>)> = Vec::new();
     for (qref, allowed) in filters {
         if allowed.is_empty() {
@@ -175,6 +176,83 @@ fn filtered_row_indices(table: &Table, filters: &ActiveFilters) -> Vec<usize> {
                 .all(|(ci, allowed)| allowed.contains(&table.columns[*ci].values[r].display()))
         })
         .collect()
+}
+
+fn filtered_row_indices(
+    table: &Table,
+    all_tables: &[Table],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+) -> Vec<usize> {
+    if relationships.is_empty() || filters.values().all(|s| s.is_empty()) {
+        return direct_filtered_rows(table, filters);
+    }
+
+    let mut map: HashMap<&str, Vec<usize>> = all_tables
+        .iter()
+        .map(|t| (t.name.as_str(), direct_filtered_rows(t, filters)))
+        .collect();
+
+    // Propagate filters across relationships (bidirectional fixpoint)
+    for _ in 0..all_tables.len().max(1) {
+        let mut changed = false;
+        for rel in relationships {
+            let Some(t_from) = all_tables.iter().find(|t| t.name == rel.from_table) else {
+                continue;
+            };
+            let Some(t_to) = all_tables.iter().find(|t| t.name == rel.to_table) else {
+                continue;
+            };
+            let (Some(ci_from), Some(ci_to)) = (
+                t_from.column_index(&rel.from_col),
+                t_to.column_index(&rel.to_col),
+            ) else {
+                continue;
+            };
+
+            let from_rows = map.get(t_from.name.as_str()).cloned().unwrap_or_default();
+            let to_rows = map.get(t_to.name.as_str()).cloned().unwrap_or_default();
+
+            if to_rows.len() < t_to.row_count() {
+                let allowed_to: HashSet<String> = to_rows
+                    .iter()
+                    .map(|&r| t_to.columns[ci_to].values[r].display())
+                    .collect();
+                let new_from: Vec<usize> = from_rows
+                    .iter()
+                    .copied()
+                    .filter(|&r| allowed_to.contains(&t_from.columns[ci_from].values[r].display()))
+                    .collect();
+                if new_from.len() < from_rows.len() {
+                    map.insert(t_from.name.as_str(), new_from);
+                    changed = true;
+                }
+            }
+
+            let from_rows = map.get(t_from.name.as_str()).cloned().unwrap_or_default();
+            if from_rows.len() < t_from.row_count() {
+                let allowed_from: HashSet<String> = from_rows
+                    .iter()
+                    .map(|&r| t_from.columns[ci_from].values[r].display())
+                    .collect();
+                let new_to: Vec<usize> = to_rows
+                    .iter()
+                    .copied()
+                    .filter(|&r| allowed_from.contains(&t_to.columns[ci_to].values[r].display()))
+                    .collect();
+                if new_to.len() < to_rows.len() {
+                    map.insert(t_to.name.as_str(), new_to);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    map.remove(table.name.as_str())
+        .unwrap_or_else(|| direct_filtered_rows(table, filters))
 }
 
 fn aggregate_values(vals: &[&Value], func: AggFunc) -> f64 {
@@ -210,13 +288,14 @@ fn eval_measure_for_filters(
     measure: &Measure,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     override_table_rows: Option<(&str, &[usize])>,
 ) -> Option<f64> {
     let parsed = parse_dax(&measure.expression).ok()?;
     let mut rfs: Vec<(String, Vec<usize>)> = tables
         .iter()
-        .map(|t| (t.name.clone(), filtered_row_indices(t, filters)))
+        .map(|t| (t.name.clone(), filtered_row_indices(t, tables, relationships, filters)))
         .collect();
     if let Some((ot, orows)) = override_table_rows {
         if let Some((_, slot)) = rfs.iter_mut().find(|(n, _)| n == ot) {
@@ -227,6 +306,7 @@ fn eval_measure_for_filters(
     let ctx = DaxContext {
         tables,
         measures,
+        relationships,
         row_ctx: None,
         row_filters: &borrowed,
     };
@@ -237,6 +317,7 @@ fn compute_series(
     visual: &VisualContainer,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
 ) -> Option<Vec<(String, f64)>> {
     let x_ref = visual
@@ -245,7 +326,7 @@ fn compute_series(
         .as_deref()
         .or_else(|| visual.bindings.rows.first().map(String::as_str))?;
     let (t, x_idx) = resolve_col(tables, x_ref)?;
-    let rows = filtered_row_indices(t, filters);
+    let rows = filtered_row_indices(t, tables, relationships, filters);
 
     let y_binding = visual.bindings.y_axis.first();
     if let Some((yr, _)) = y_binding {
@@ -258,8 +339,15 @@ fn compute_series(
             let mut out: Vec<(String, f64)> = groups
                 .into_iter()
                 .map(|(k, r_idx)| {
-                    let v = eval_measure_for_filters(m, tables, measures, filters, Some((&t.name, &r_idx)))
-                        .unwrap_or(0.0);
+                    let v = eval_measure_for_filters(
+                        m,
+                        tables,
+                        measures,
+                        relationships,
+                        filters,
+                        Some((&t.name, &r_idx)),
+                    )
+                    .unwrap_or(0.0);
                     (k, v)
                 })
                 .collect();
@@ -318,15 +406,16 @@ fn draw_card(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
     let (val_text, sub_text) = if let Some((y_ref, func)) = visual.bindings.y_axis.first() {
         if let Some(m) = find_measure(measures, y_ref) {
-            let res = eval_measure_for_filters(m, tables, measures, filters, None).unwrap_or(0.0);
+            let res = eval_measure_for_filters(m, tables, measures, relationships, filters, None).unwrap_or(0.0);
             (format_float(res), format!("📐 {}", m.name))
         } else if let Some((t, ci)) = resolve_col(tables, y_ref) {
-            let rows = filtered_row_indices(t, filters);
+            let rows = filtered_row_indices(t, tables, relationships, filters);
             let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
             let res = aggregate_values(&vals, *func);
             (format_float(res), format!("{} ({})", func.label(), y_ref))
@@ -359,6 +448,7 @@ fn draw_multi_card(
     visual: &VisualContainer,
     scale: f32,
     tables: &[Table],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
@@ -369,7 +459,7 @@ fn draw_multi_card(
             .iter()
             .map(|(y_ref, func)| {
                 if let Some((t, ci)) = resolve_col(tables, y_ref) {
-                    let rows = filtered_row_indices(t, filters);
+                    let rows = filtered_row_indices(t, tables, relationships, filters);
                     let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
                     (y_ref.clone(), format_float(aggregate_values(&vals, *func)))
                 } else {
@@ -413,10 +503,11 @@ fn draw_column_chart(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    let data = compute_series(visual, tables, measures, filters).unwrap_or_else(sample_series);
+    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
     if data.is_empty() {
         return;
     }
@@ -461,10 +552,11 @@ fn draw_bar_chart(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    let data = compute_series(visual, tables, measures, filters).unwrap_or_else(sample_series);
+    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
     if data.is_empty() {
         return;
     }
@@ -509,11 +601,12 @@ fn draw_line_chart(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
     filled: bool,
 ) {
-    let data = compute_series(visual, tables, measures, filters).unwrap_or_else(sample_series);
+    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
     if data.len() < 2 {
         return;
     }
@@ -567,10 +660,11 @@ fn draw_pie_chart(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     donut: bool,
 ) {
-    let data = compute_series(visual, tables, measures, filters).unwrap_or_else(sample_series);
+    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
     let total: f64 = data.iter().map(|(_, v)| (*v).max(0.0)).sum();
     if total <= 0.0 {
         return;
@@ -625,6 +719,7 @@ fn draw_gauge(
     visual: &VisualContainer,
     scale: f32,
     tables: &[Table],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
@@ -634,7 +729,7 @@ fn draw_gauge(
         .first()
         .and_then(|(yr, func)| {
             resolve_col(tables, yr).map(|(t, ci)| {
-                let rows = filtered_row_indices(t, filters);
+                let rows = filtered_row_indices(t, tables, relationships, filters);
                 let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
                 aggregate_values(&vals, *func)
             })
@@ -678,6 +773,7 @@ fn draw_scatter(
     visual: &VisualContainer,
     _scale: f32,
     tables: &[Table],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
@@ -689,7 +785,7 @@ fn draw_scatter(
     {
         if let (Some((tx, xi)), Some((ty, yi))) = (resolve_col(tables, xr), resolve_col(tables, yr)) {
             if tx.name == ty.name {
-                filtered_row_indices(tx, filters)
+                filtered_row_indices(tx, tables, relationships, filters)
                     .into_iter()
                     .take(80)
                     .filter_map(|r| Some((tx.columns[xi].values[r].as_f64()?, ty.columns[yi].values[r].as_f64()?)))
@@ -722,6 +818,7 @@ fn draw_table(
     visual: &VisualContainer,
     scale: f32,
     tables: &[Table],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
 ) {
     let mut cols: Vec<String> = visual.bindings.rows.clone();
@@ -770,7 +867,7 @@ fn draw_table(
     let resolved: Vec<Option<(&Table, usize)>> =
         cols.iter().map(|c| resolve_col(tables, c)).collect();
     if let Some(Some((first_t, _))) = resolved.iter().find(|x| x.is_some()) {
-        let rows = filtered_row_indices(first_t, filters);
+        let rows = filtered_row_indices(first_t, tables, relationships, filters);
         let max_rows = ((body.height() - 22.0) / 17.0).floor().max(0.0) as usize;
         for (ri, &row_idx) in rows.iter().take(max_rows).enumerate() {
             let y = body.min.y + 22.0 + ri as f32 * 17.0;
@@ -904,11 +1001,12 @@ fn draw_map(
     scale: f32,
     tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
     painter.rect_filled(body, 4.0, egui::Color32::from_rgb(228, 238, 248));
-    let data = compute_series(visual, tables, measures, filters).unwrap_or_else(|| {
+    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(|| {
         vec![
             ("Norte".into(), 65.0),
             ("Centro".into(), 90.0),

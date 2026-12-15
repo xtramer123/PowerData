@@ -2,50 +2,10 @@
 //! Displays table cards that can be dragged around, and relationship lines
 //! with cardinality (1 : *).
 
-use crate::data::table::Table;
+pub use crate::data::table::{Cardinality, Relationship, Table};
 use crate::pbix::DataTable;
 use eframe::egui;
 use std::collections::HashMap;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Relationship {
-    pub from_table: String,
-    pub from_col: String,
-    pub to_table: String,
-    pub to_col: String,
-    pub cardinality: Cardinality,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cardinality {
-    ManyToOne,
-    OneToOne,
-    OneToMany,
-}
-
-impl Cardinality {
-    pub const ALL: [Cardinality; 3] = [
-        Cardinality::ManyToOne,
-        Cardinality::OneToOne,
-        Cardinality::OneToMany,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Cardinality::ManyToOne => "Varios a uno (*:1)",
-            Cardinality::OneToOne => "Uno a uno (1:1)",
-            Cardinality::OneToMany => "Uno a varios (1:*)",
-        }
-    }
-
-    pub fn badges(self) -> (&'static str, &'static str) {
-        match self {
-            Cardinality::ManyToOne => ("*", "1"),
-            Cardinality::OneToOne => ("1", "1"),
-            Cardinality::OneToMany => ("1", "*"),
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct ModelDiagramState {

@@ -766,6 +766,116 @@ pub fn looks_like_header_row(t: &Table) -> bool {
     first_types.iter().zip(&rest_types).any(|(a, b)| a != b) || t.columns.iter().all(|c| !c.values[0].is_null())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+    LeftOuter,
+    Inner,
+}
+
+impl JoinKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            JoinKind::LeftOuter => "Externa izquierda (todas las filas izq.)",
+            JoinKind::Inner => "Interna (solo coincidencias)",
+        }
+    }
+}
+
+/// Combines (merges) two tables on matching key columns, like Power Query Merge Queries.
+pub fn merge_tables(
+    left: &Table,
+    right: &Table,
+    left_col: &str,
+    right_col: &str,
+    kind: JoinKind,
+    new_name: &str,
+) -> Result<Table, String> {
+    let li = left.require_column(left_col)?;
+    let ri = right.require_column(right_col)?;
+
+    let mut right_index: HashMap<String, Vec<usize>> = HashMap::new();
+    for r in 0..right.row_count() {
+        let key = right.columns[ri].values[r].display();
+        right_index.entry(key).or_default().push(r);
+    }
+
+    let mut out_cols: Vec<Column> = left
+        .columns
+        .iter()
+        .map(|c| Column::new(c.name.clone(), c.dtype, Vec::new()))
+        .collect();
+    let right_col_indices: Vec<usize> = (0..right.column_count()).filter(|&i| i != ri).collect();
+    for &ci in &right_col_indices {
+        let cname = if out_cols.iter().any(|c| c.name == right.columns[ci].name) {
+            format!("{}.{}", right.name, right.columns[ci].name)
+        } else {
+            right.columns[ci].name.clone()
+        };
+        out_cols.push(Column::new(cname, right.columns[ci].dtype, Vec::new()));
+    }
+
+    for lr in 0..left.row_count() {
+        let key = left.columns[li].values[lr].display();
+        if let Some(matches) = right_index.get(&key) {
+            for &rr in matches {
+                for (ci, col) in left.columns.iter().enumerate() {
+                    out_cols[ci].values.push(col.values[lr].clone());
+                }
+                for (offset, &rci) in right_col_indices.iter().enumerate() {
+                    out_cols[left.column_count() + offset]
+                        .values
+                        .push(right.columns[rci].values[rr].clone());
+                }
+            }
+        } else if kind == JoinKind::LeftOuter {
+            for (ci, col) in left.columns.iter().enumerate() {
+                out_cols[ci].values.push(col.values[lr].clone());
+            }
+            for offset in 0..right_col_indices.len() {
+                out_cols[left.column_count() + offset]
+                    .values
+                    .push(Value::Null);
+            }
+        }
+    }
+
+    Ok(Table::new(new_name, out_cols))
+}
+
+/// Appends (unions) two tables vertically by column name, like Power Query Append Queries.
+pub fn append_tables(first: &Table, second: &Table, new_name: &str) -> Table {
+    let mut col_names: Vec<String> = first.column_names();
+    for c in &second.columns {
+        if !col_names.contains(&c.name) {
+            col_names.push(c.name.clone());
+        }
+    }
+    let mut out_cols: Vec<Column> = col_names
+        .iter()
+        .map(|name| {
+            let mut vals = Vec::with_capacity(first.row_count() + second.row_count());
+            if let Some(ci) = first.column_index(name) {
+                vals.extend(first.columns[ci].values.iter().cloned());
+            } else {
+                vals.extend(std::iter::repeat(Value::Null).take(first.row_count()));
+            }
+            if let Some(ci) = second.column_index(name) {
+                vals.extend(second.columns[ci].values.iter().cloned());
+            } else {
+                vals.extend(std::iter::repeat(Value::Null).take(second.row_count()));
+            }
+            let dtype = super::value::native_type(vals.iter());
+            Column::new(name.clone(), dtype, vals)
+        })
+        .collect();
+    for col in &mut out_cols {
+        if col.dtype == DataType::Any {
+            col.dtype = DataType::Text;
+        }
+    }
+    Table::new(new_name, out_cols)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -860,5 +970,31 @@ mod tests {
     fn missing_column_is_an_error() {
         let step = Step::RemoveColumns(vec!["NoExiste".into()]);
         assert!(step.apply(&sample()).is_err());
+    }
+
+    #[test]
+    fn merges_and_appends_tables() {
+        let left = Table::new(
+            "Ventas",
+            vec![
+                Column::new("Prod", DataType::Text, vec![Value::text("A"), Value::text("B")]),
+                Column::new("Qty", DataType::Integer, vec![Value::Int(2), Value::Int(5)]),
+            ],
+        );
+        let right = Table::new(
+            "Productos",
+            vec![
+                Column::new("Prod", DataType::Text, vec![Value::text("A")]),
+                Column::new("Cat", DataType::Text, vec![Value::text("Tech")]),
+            ],
+        );
+        let merged = merge_tables(&left, &right, "Prod", "Prod", JoinKind::LeftOuter, "Merged").unwrap();
+        assert_eq!(merged.row_count(), 2);
+        assert_eq!(merged.columns[2].values[0], Value::text("Tech"));
+        assert_eq!(merged.columns[2].values[1], Value::Null);
+
+        let appended = append_tables(&left, &right, "Unida");
+        assert_eq!(appended.row_count(), 3);
+        assert_eq!(appended.column_names(), vec!["Prod", "Qty", "Cat"]);
     }
 }

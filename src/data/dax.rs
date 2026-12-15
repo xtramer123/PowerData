@@ -3,7 +3,7 @@
 //! - Calculated Columns (Table[Col], IF, SWITCH, UPPER/LOWER/LEFT/RIGHT, YEAR/MONTH/DAY, ...)
 //! - Calculated Tables (CALENDAR, SUMMARIZE, VALUES/DISTINCT)
 
-use super::table::{Column, Table};
+use super::table::{Column, Relationship, Table};
 use super::value::{DataType, HashKey, Value};
 use chrono::{Datelike, Local, NaiveDate};
 use std::cmp::Ordering;
@@ -391,6 +391,7 @@ pub fn dax_function_hints() -> &'static [&'static str] {
         "MONTH(x)",
         "QUARTER(x)",
         "DATEDIFF(d1, d2, \"DAY\")",
+        "RELATED(Tabla[Col])",
         "CALENDAR(DATE(2024,1,1), DATE(2024,12,31))",
         "FILTER(Tabla, cond)",
         "TOPN(5, Tabla, Tabla[Col])",
@@ -403,6 +404,7 @@ pub fn dax_function_hints() -> &'static [&'static str] {
 pub struct DaxContext<'a> {
     pub tables: &'a [Table],
     pub measures: &'a [Measure],
+    pub relationships: &'a [Relationship],
     pub row_ctx: Option<(&'a str, usize)>,
     pub row_filters: &'a [(&'a str, Vec<usize>)],
 }
@@ -679,6 +681,7 @@ fn eval_call(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Result<Value
                 let sub_ctx = DaxContext {
                     tables: ctx.tables,
                     measures: ctx.measures,
+                    relationships: ctx.relationships,
                     row_ctx: Some((t.name.as_str(), r)),
                     row_filters: ctx.row_filters,
                 };
@@ -728,6 +731,49 @@ fn eval_call(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Result<Value
             Ok(Value::Bool(matches!(v, Value::Text(_))))
         }
         "NOW" => Ok(Value::DateTime(Local::now().naive_local())),
+        "RELATED" => {
+            let (cur_table, cur_row) = ctx
+                .row_ctx
+                .ok_or("RELATED requiere un contexto de fila (columna calculada o iterador)")?;
+            let col_expr = args.first().ok_or("RELATED requiere Tabla[Columna]")?;
+            let (target_t, target_ci) = resolve_col_expr(col_expr, ctx)?;
+            if target_t.name == cur_table {
+                return Ok(target_t.columns[target_ci].values[cur_row].clone());
+            }
+            let src_t = ctx.find_table(cur_table)?;
+            // Find relationship between cur_table and target_t.name
+            let (src_col, dst_col) = ctx
+                .relationships
+                .iter()
+                .find_map(|rel| {
+                    if rel.from_table == cur_table && rel.to_table == target_t.name {
+                        Some((rel.from_col.as_str(), rel.to_col.as_str()))
+                    } else if rel.to_table == cur_table && rel.from_table == target_t.name {
+                        Some((rel.to_col.as_str(), rel.from_col.as_str()))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "No hay una relación activa entre '{}' y '{}'",
+                        cur_table, target_t.name
+                    )
+                })?;
+            let src_key_ci = src_t.require_column(src_col)?;
+            let dst_key_ci = target_t.require_column(dst_col)?;
+            let key_val = &src_t.columns[src_key_ci].values[cur_row];
+            if key_val.is_null() {
+                return Ok(Value::Null);
+            }
+            let key_str = key_val.display();
+            for r in 0..target_t.row_count() {
+                if target_t.columns[dst_key_ci].values[r].display() == key_str {
+                    return Ok(target_t.columns[target_ci].values[r].clone());
+                }
+            }
+            Ok(Value::Null)
+        }
         "CALCULATE" => {
             if args.is_empty() {
                 return Err("CALCULATE requiere al menos 1 argumento".into());
@@ -746,6 +792,7 @@ fn eval_call(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Result<Value
             let sub_ctx = DaxContext {
                 tables: ctx.tables,
                 measures: ctx.measures,
+                relationships: ctx.relationships,
                 row_ctx: ctx.row_ctx,
                 row_filters: &borrowed,
             };
@@ -937,6 +984,7 @@ pub fn add_calculated_column(
     table: &mut Table,
     all_tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     formula: &str,
 ) -> Result<String, String> {
     let (col_name, expr_src) = split_assignment(formula)?;
@@ -946,6 +994,7 @@ pub fn add_calculated_column(
         let ctx = DaxContext {
             tables: all_tables,
             measures,
+            relationships,
             row_ctx: Some((&table.name, r)),
             row_filters: &[],
         };
@@ -961,6 +1010,7 @@ pub fn add_calculated_column(
 pub fn eval_calculated_table(
     all_tables: &[Table],
     measures: &[Measure],
+    relationships: &[Relationship],
     formula: &str,
 ) -> Result<Table, String> {
     let (table_name, expr_src) = split_assignment(formula)?;
@@ -968,6 +1018,7 @@ pub fn eval_calculated_table(
     let ctx = DaxContext {
         tables: all_tables,
         measures,
+        relationships,
         row_ctx: None,
         row_filters: &[],
     };
@@ -1054,6 +1105,7 @@ pub fn eval_calculated_table(
                     let sub_ctx = DaxContext {
                         tables: all_tables,
                         measures,
+                        relationships,
                         row_ctx: None,
                         row_filters: &rf,
                     };
@@ -1079,6 +1131,7 @@ pub fn eval_calculated_table(
                 let row_ctx = DaxContext {
                     tables: all_tables,
                     measures,
+                    relationships,
                     row_ctx: Some((src_t.name.as_str(), r)),
                     row_filters: &[],
                 };
@@ -1108,6 +1161,7 @@ pub fn eval_calculated_table(
                     let row_ctx = DaxContext {
                         tables: all_tables,
                         measures,
+                        relationships,
                         row_ctx: Some((src_t.name.as_str(), r)),
                         row_filters: &[],
                     };
@@ -1153,6 +1207,7 @@ mod tests {
         let ctx = DaxContext {
             tables: &tables,
             measures: &[],
+            relationships: &[],
             row_ctx: None,
             row_filters: &[],
         };
@@ -1175,6 +1230,7 @@ mod tests {
             &mut tables[0],
             &copy,
             &[],
+            &[],
             "Nivel = IF(Ventas[Total] > 100, \"Alta\", \"Baja\")",
         )
         .unwrap();
@@ -1183,6 +1239,7 @@ mod tests {
 
         let cal = eval_calculated_table(
             &tables,
+            &[],
             &[],
             "Calendario = CALENDAR(DATE(2024, 1, 1), DATE(2024, 1, 3))",
         )
@@ -1197,6 +1254,7 @@ mod tests {
         let ctx = DaxContext {
             tables: &tables,
             measures: &[],
+            relationships: &[],
             row_ctx: None,
             row_filters: &[],
         };
@@ -1209,10 +1267,10 @@ mod tests {
         let q = eval_dax(&parse_dax("QUARTER(DATE(2026, 8, 15))").unwrap(), &ctx).unwrap();
         assert_eq!(q, Value::Int(3));
 
-        let filtered = eval_calculated_table(&tables, &[], "SoloA = FILTER(Ventas, Ventas[Producto] = \"A\")").unwrap();
+        let filtered = eval_calculated_table(&tables, &[], &[], "SoloA = FILTER(Ventas, Ventas[Producto] = \"A\")").unwrap();
         assert_eq!(filtered.row_count(), 2);
 
-        let top1 = eval_calculated_table(&tables, &[], "Top1 = TOPN(1, Ventas, Ventas[Total])").unwrap();
+        let top1 = eval_calculated_table(&tables, &[], &[], "Top1 = TOPN(1, Ventas, Ventas[Total])").unwrap();
         assert_eq!(top1.row_count(), 1);
         assert_eq!(top1.columns[1].values[0], Value::Float(250.0));
     }
