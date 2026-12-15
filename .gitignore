@@ -1,0 +1,22 @@
+# Artefactos de compilación de Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Archivos de respaldo, temporales y de prueba
+*.bak
+*.tmp
+*.swp
+*.swo
+*~
+
+# Entornos e IDEs
+.vscode/
+.idea/
+*.iml
+.zed/
+
+# Archivos del sistema operativo
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,1269 @@
+mod data;
+mod pbix;
+mod ui;
+
+use data::dax::{
+    add_calculated_column, dax_function_hints, eval_calculated_table, parse_dax, split_assignment,
+    Measure,
+};
+use data::query::Query;
+use data::table::{unique_name, Table};
+use eframe::egui;
+use pbix::{
+    AggFunc, DataTable, PbixDocument, ReportPage, VisualBindings, VisualContainer, VisualFormat,
+};
+use ui::import_dialog::ImportDialog;
+use ui::model_view::{render_model_diagram, ModelDiagramState};
+use ui::query_editor::QueryEditor;
+use ui::table_grid::render_table_grid;
+use ui::visual_renderer::{draw_visual, ActiveFilters, VISUAL_CATALOG};
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1360.0, 820.0])
+            .with_title("PowerData - Visor PBIX y Transformación de Datos"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "PowerData",
+        options,
+        Box::new(|_cc| Ok(Box::new(PowerDataApp::new()))),
+    )
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ViewMode {
+    Report,
+    Data,
+    Model,
+}
+
+enum DaxKind {
+    Measure,
+    Column,
+    Table,
+}
+
+struct DaxModal {
+    kind: DaxKind,
+    target_table: String,
+    formula: String,
+    error: Option<String>,
+}
+
+struct PowerDataApp {
+    doc: PbixDocument,
+    view_mode: ViewMode,
+    active_page: usize,
+    selected_visual: Option<String>,
+    status_error: Option<String>,
+    queries: Vec<Query>,
+    loaded_tables: Vec<Table>,
+    dax_tables: Vec<Table>,
+    measures: Vec<Measure>,
+    active_data_table: usize,
+    import_dialog: Option<ImportDialog>,
+    query_editor: Option<QueryEditor>,
+    model_state: ModelDiagramState,
+    next_visual_seq: usize,
+    active_filters: ActiveFilters,
+    renaming_page: Option<(usize, String)>,
+    dax_modal: Option<DaxModal>,
+}
+
+impl PowerDataApp {
+    fn new() -> Self {
+        Self {
+            doc: PbixDocument::sample(),
+            view_mode: ViewMode::Report,
+            active_page: 0,
+            selected_visual: None,
+            status_error: None,
+            queries: Vec::new(),
+            loaded_tables: Vec::new(),
+            dax_tables: Vec::new(),
+            measures: Vec::new(),
+            active_data_table: 0,
+            import_dialog: None,
+            query_editor: None,
+            model_state: ModelDiagramState::with_sample_relationships(),
+            next_visual_seq: 1,
+            active_filters: ActiveFilters::new(),
+            renaming_page: None,
+            dax_modal: None,
+        }
+    }
+
+    fn open_pbix_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Power BI", &["pbix", "pbit"])
+            .pick_file()
+        {
+            match PbixDocument::from_file(&path) {
+                Ok(doc) => {
+                    self.doc = doc;
+                    self.active_page = 0;
+                    self.selected_visual = None;
+                    self.status_error = None;
+                    self.model_state.positions.clear();
+                    self.model_state.relationships.clear();
+                }
+                Err(err) => {
+                    self.status_error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn open_csv_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Texto / CSV", &["csv", "tsv", "txt"])
+            .pick_file()
+        {
+            match ImportDialog::open_csv(path) {
+                Ok(dlg) => {
+                    self.import_dialog = Some(dlg);
+                    self.status_error = None;
+                }
+                Err(err) => self.status_error = Some(err),
+            }
+        }
+    }
+
+    fn open_excel_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Libro de Excel", &["xlsx", "xls", "xlsm", "xlsb", "ods"])
+            .pick_file()
+        {
+            match ImportDialog::open_excel(path) {
+                Ok(dlg) => {
+                    self.import_dialog = Some(dlg);
+                    self.status_error = None;
+                }
+                Err(err) => self.status_error = Some(err),
+            }
+        }
+    }
+
+    fn export_table_csv_dialog(&mut self, table_idx: usize) {
+        let Some(table) = self.loaded_tables.get(table_idx) else {
+            return;
+        };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("{}.csv", table.name))
+            .add_filter("CSV (UTF-8)", &["csv"])
+            .save_file()
+        {
+            match table.to_csv().and_then(|csv| {
+                std::fs::write(&path, csv)
+                    .map_err(|e| format!("No se pudo guardar el archivo CSV: {e}"))
+            }) {
+                Ok(()) => self.status_error = None,
+                Err(err) => self.status_error = Some(err),
+            }
+        }
+    }
+
+    fn apply_queries(&mut self) {
+        let mut tables = Vec::with_capacity(self.queries.len());
+        let mut first_err = None;
+        for q in &self.queries {
+            match q.evaluate_all() {
+                Ok(t) => tables.push(t),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(format!(
+                            "Error en consulta '{}' (paso {}): {}",
+                            q.name, e.step, e.message
+                        ));
+                    }
+                }
+            }
+        }
+        tables.extend(self.dax_tables.iter().cloned());
+        self.loaded_tables = tables;
+        if self.active_data_table >= self.loaded_tables.len() {
+            self.active_data_table = self.loaded_tables.len().saturating_sub(1);
+        }
+        self.status_error = first_err;
+    }
+
+    fn add_queries(&mut self, incoming: Vec<Query>, open_editor: bool) {
+        let mut first_idx = self.queries.len();
+        for mut q in incoming {
+            let name = unique_name(&q.name, |n| self.queries.iter().any(|x| x.name == n));
+            q.name = name;
+            self.queries.push(q);
+        }
+        if first_idx >= self.queries.len() {
+            first_idx = self.queries.len().saturating_sub(1);
+        }
+        if open_editor && !self.queries.is_empty() {
+            self.query_editor = Some(QueryEditor::new(self.queries.clone(), first_idx));
+        } else {
+            self.apply_queries();
+            if !self.loaded_tables.is_empty() {
+                self.active_data_table = self.loaded_tables.len() - 1;
+                self.view_mode = ViewMode::Data;
+            }
+        }
+    }
+
+    fn all_field_tables(&self) -> Vec<DataTable> {
+        let mut out: Vec<DataTable> = self
+            .loaded_tables
+            .iter()
+            .map(|t| DataTable {
+                name: t.name.clone(),
+                columns: t.column_names(),
+            })
+            .collect();
+        for t in &self.doc.tables {
+            if !out.iter().any(|x| x.name == t.name) {
+                out.push(t.clone());
+            }
+        }
+        for m in &self.measures {
+            if let Some(t) = out.iter_mut().find(|x| x.name == m.table) {
+                if !t.columns.contains(&m.name) {
+                    t.columns.push(m.name.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+impl eframe::App for PowerDataApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // If Power Query Editor is open, it takes over the window (just like Power BI Desktop)
+        if let Some(editor) = &mut self.query_editor {
+            if let Some(apply) = editor.show(ctx) {
+                if apply {
+                    self.queries = editor.queries.clone();
+                    self.apply_queries();
+                    if !self.loaded_tables.is_empty() {
+                        self.view_mode = ViewMode::Data;
+                    }
+                }
+                self.query_editor = None;
+            }
+            return;
+        }
+
+        // Top Ribbon (Power BI style)
+        egui::TopBottomPanel::top("ribbon")
+            .exact_height(48.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(242, 200, 17),
+                        egui::RichText::new("PowerData").strong().size(18.0),
+                    );
+                    ui.separator();
+
+                    if ui.button("📂 Abrir .pbix").clicked() {
+                        self.open_pbix_dialog();
+                    }
+
+                    ui.menu_button("📥 Obtener datos", |ui| {
+                        if ui.button("📄 Texto o CSV...").clicked() {
+                            ui.close_menu();
+                            self.open_csv_dialog();
+                        }
+                        if ui.button("📊 Libro de Excel...").clicked() {
+                            ui.close_menu();
+                            self.open_excel_dialog();
+                        }
+                        ui.separator();
+                        if ui.button("📝 Especificar datos (Pegar)...").clicked() {
+                            ui.close_menu();
+                            self.import_dialog = Some(ImportDialog::open_manual());
+                        }
+                    });
+
+                    if ui
+                        .add_enabled(
+                            !self.queries.is_empty(),
+                            egui::Button::new("⚙ Transformar datos"),
+                        )
+                        .clicked()
+                    {
+                        self.query_editor = Some(QueryEditor::new(
+                            self.queries.clone(),
+                            self.active_data_table,
+                        ));
+                    }
+
+                    if ui
+                        .add_enabled(!self.queries.is_empty(), egui::Button::new("🔄 Actualizar"))
+                        .clicked()
+                    {
+                        for q in &mut self.queries {
+                            let _ = q.refresh();
+                        }
+                        self.apply_queries();
+                    }
+
+                    if ui.button("📐 Medida DAX").clicked() {
+                        let tname = field_tables_first(&self.loaded_tables, &self.doc.tables);
+                        self.dax_modal = Some(DaxModal {
+                            kind: DaxKind::Measure,
+                            target_table: tname.clone(),
+                            formula: format!("Total = SUM({tname}[Columna])"),
+                            error: None,
+                        });
+                    }
+
+                    if ui.button("📊 Tabla DAX").clicked() {
+                        self.dax_modal = Some(DaxModal {
+                            kind: DaxKind::Table,
+                            target_table: String::new(),
+                            formula: "Calendario = CALENDAR(DATE(2024,1,1), DATE(2024,12,31))".into(),
+                            error: None,
+                        });
+                    }
+
+                    if ui.button("✨ Ejemplo").clicked() {
+                        self.doc = PbixDocument::sample();
+                        self.active_page = 0;
+                        self.selected_visual = None;
+                        self.status_error = None;
+                        self.model_state = ModelDiagramState::with_sample_relationships();
+                    }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new(&self.doc.file_name).strong());
+
+                    if let Some(err) = &self.status_error {
+                        ui.separator();
+                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    }
+                });
+            });
+
+        // Left Rail (Report / Data / Model)
+        egui::SidePanel::left("left_rail")
+            .exact_width(78.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(12.0);
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::Report, "📊\nInforme")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Report;
+                    }
+                    ui.add_space(12.0);
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::Data, "📋\nDatos")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Data;
+                    }
+                    ui.add_space(12.0);
+                    if ui
+                        .selectable_label(self.view_mode == ViewMode::Model, "🔗\nModelo")
+                        .clicked()
+                    {
+                        self.view_mode = ViewMode::Model;
+                    }
+                });
+            });
+
+        // Right Panels: Fields + Visualizations
+        let field_tables = self.all_field_tables();
+        egui::SidePanel::right("right_panels")
+            .default_width(270.0)
+            .min_width(220.0)
+            .show(ctx, |ui| {
+                ui.heading("Campos");
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt("fields_scroll")
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        if field_tables.is_empty() {
+                            ui.weak("No se detectaron tablas.");
+                        } else {
+                            let mut open_query_idx: Option<usize> = None;
+                            let mut refresh_query_idx: Option<usize> = None;
+                            let mut export_table_idx: Option<usize> = None;
+                            let mut delete_table_name: Option<String> = None;
+                            let mut delete_measure: Option<(String, String)> = None;
+                            for table in &field_tables {
+                                let hdr = egui::CollapsingHeader::new(format!("🗂 {}", table.name))
+                                    .default_open(true)
+                                    .show(ui, |ui| {
+                                        for col in &table.columns {
+                                            let is_m = self
+                                                .measures
+                                                .iter()
+                                                .any(|m| m.table == table.name && &m.name == col);
+                                            let prefix = if is_m { "  📐" } else { "  •" };
+                                            let lbl = ui.label(format!("{prefix} {col}"));
+                                            if is_m {
+                                                lbl.context_menu(|ui| {
+                                                    if ui.button("🗑 Eliminar medida").clicked() {
+                                                        delete_measure = Some((
+                                                            table.name.clone(),
+                                                            col.clone(),
+                                                        ));
+                                                        ui.close_menu();
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                hdr.header_response.context_menu(|ui| {
+                                    let first_col = table
+                                        .columns
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| "Columna".into());
+                                    if ui.button("📐 Nueva medida (DAX)...").clicked() {
+                                        self.dax_modal = Some(DaxModal {
+                                            kind: DaxKind::Measure,
+                                            target_table: table.name.clone(),
+                                            formula: format!(
+                                                "Total {first_col} = SUM({}[{first_col}])",
+                                                table.name
+                                            ),
+                                            error: None,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("➕ Nueva columna (DAX)...").clicked() {
+                                        self.dax_modal = Some(DaxModal {
+                                            kind: DaxKind::Column,
+                                            target_table: table.name.clone(),
+                                            formula: format!(
+                                                "NuevaColumna = IF({}[{first_col}] <> BLANK(), \"OK\", \"Vacío\")",
+                                                table.name
+                                            ),
+                                            error: None,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("📊 Nueva tabla (DAX)...").clicked() {
+                                        self.dax_modal = Some(DaxModal {
+                                            kind: DaxKind::Table,
+                                            target_table: table.name.clone(),
+                                            formula: format!(
+                                                "Resumen_{} = SUMMARIZE({}, {}[{first_col}], \"Conteo\", COUNTROWS({}))",
+                                                table.name, table.name, table.name, table.name
+                                            ),
+                                            error: None,
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if let Some(ti) =
+                                        self.loaded_tables.iter().position(|t| t.name == table.name)
+                                    {
+                                        ui.separator();
+                                        if ui.button("💾 Exportar a CSV...").clicked() {
+                                            export_table_idx = Some(ti);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if let Some(qi) =
+                                        self.queries.iter().position(|q| q.name == table.name)
+                                    {
+                                        if ui.button("⚙ Editar consulta (Power Query)").clicked() {
+                                            open_query_idx = Some(qi);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("🔄 Actualizar datos").clicked() {
+                                            refresh_query_idx = Some(qi);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    let is_user_table = self.queries.iter().any(|q| q.name == table.name)
+                                        || self.dax_tables.iter().any(|t| t.name == table.name);
+                                    if is_user_table {
+                                        ui.separator();
+                                        if ui.button("🗑 Eliminar tabla").clicked() {
+                                            delete_table_name = Some(table.name.clone());
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(qi) = open_query_idx {
+                                self.query_editor =
+                                    Some(QueryEditor::new(self.queries.clone(), qi));
+                            }
+                            if let Some(qi) = refresh_query_idx {
+                                if let Some(q) = self.queries.get_mut(qi) {
+                                    let _ = q.refresh();
+                                }
+                                self.apply_queries();
+                            }
+                            if let Some(ti) = export_table_idx {
+                                self.export_table_csv_dialog(ti);
+                            }
+                            if let Some(tname) = delete_table_name {
+                                self.queries.retain(|q| q.name != tname);
+                                self.dax_tables.retain(|t| t.name != tname);
+                                self.measures.retain(|m| m.table != tname);
+                                self.apply_queries();
+                            }
+                            if let Some((tname, mname)) = delete_measure {
+                                self.measures
+                                    .retain(|m| !(m.table == tname && m.name == mname));
+                            }
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.heading("Visualizaciones");
+                ui.separator();
+                self.render_visual_inspector(ui, &field_tables);
+            });
+
+        // Bottom Page Tabs (only in Report mode)
+        if self.view_mode == ViewMode::Report {
+            egui::TopBottomPanel::bottom("page_tabs")
+                .exact_height(32.0)
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(8.0);
+                        let page_count = self.doc.pages.len();
+                        let mut delete_page: Option<usize> = None;
+                        let mut duplicate_page: Option<usize> = None;
+                        for (idx, page) in self.doc.pages.iter().enumerate() {
+                            if let Some((r_idx, buf)) = &mut self.renaming_page {
+                                if *r_idx == idx {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(buf).desired_width(110.0),
+                                    );
+                                    if resp.lost_focus()
+                                        || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        if !buf.trim().is_empty() {
+                                            // apply after loop
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            let selected = idx == self.active_page;
+                            let resp = ui.selectable_label(selected, &page.display_name);
+                            if resp.clicked() {
+                                self.active_page = idx;
+                                self.selected_visual = None;
+                            }
+                            if resp.double_clicked() {
+                                self.renaming_page = Some((idx, page.display_name.clone()));
+                            }
+                            resp.context_menu(|ui| {
+                                if ui.button("Cambiar nombre").clicked() {
+                                    self.renaming_page = Some((idx, page.display_name.clone()));
+                                    ui.close_menu();
+                                }
+                                if ui.button("Duplicar página").clicked() {
+                                    duplicate_page = Some(idx);
+                                    ui.close_menu();
+                                }
+                                if page_count > 1 && ui.button("Eliminar página").clicked() {
+                                    delete_page = Some(idx);
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                        if let Some((r_idx, buf)) = self.renaming_page.take() {
+                            let commit = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                || ui.input(|i| i.pointer.any_click());
+                            if commit {
+                                if let Some(p) = self.doc.pages.get_mut(r_idx) {
+                                    if !buf.trim().is_empty() {
+                                        p.display_name = buf.trim().to_string();
+                                    }
+                                }
+                            } else {
+                                self.renaming_page = Some((r_idx, buf));
+                            }
+                        }
+                        if let Some(idx) = duplicate_page {
+                            if let Some(src) = self.doc.pages.get(idx).cloned() {
+                                let n = self.doc.pages.len() + 1;
+                                let mut copy = src;
+                                copy.name = format!("ReportSection{n}");
+                                copy.display_name = format!("{} (copia)", copy.display_name);
+                                self.doc.pages.insert(idx + 1, copy);
+                                self.active_page = idx + 1;
+                                self.selected_visual = None;
+                            }
+                        }
+                        if let Some(idx) = delete_page {
+                            self.doc.pages.remove(idx);
+                            if self.active_page >= self.doc.pages.len() {
+                                self.active_page = self.doc.pages.len().saturating_sub(1);
+                            }
+                            self.selected_visual = None;
+                        }
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("Agregar nueva página")
+                            .clicked()
+                        {
+                            let n = self.doc.pages.len() + 1;
+                            self.doc.pages.push(ReportPage {
+                                name: format!("ReportSection{n}"),
+                                display_name: format!("Página {n}"),
+                                width: 1280.0,
+                                height: 720.0,
+                                visuals: Vec::new(),
+                            });
+                            self.active_page = self.doc.pages.len() - 1;
+                            self.selected_visual = None;
+                        }
+                        if !self.active_filters.is_empty() {
+                            ui.separator();
+                            if ui.small_button("🧹 Limpiar filtros").clicked() {
+                                self.active_filters.clear();
+                            }
+                        }
+                    });
+                });
+        }
+
+        // Main Center Area
+        egui::CentralPanel::default().show(ctx, |ui| match self.view_mode {
+            ViewMode::Report => self.render_report_canvas(ui),
+            ViewMode::Data => self.render_data_view(ui),
+            ViewMode::Model => self.render_model_view(ui, ctx),
+        });
+
+        // Modal import dialog (if active)
+        if let Some(dlg) = &mut self.import_dialog {
+            if let Some(result) = dlg.show(ctx) {
+                self.import_dialog = None;
+                if let Some(res) = result {
+                    self.add_queries(res.queries, res.open_editor);
+                }
+            }
+        }
+
+        // Modal DAX editor (if active)
+        self.show_dax_modal(ctx);
+    }
+}
+
+impl PowerDataApp {
+    fn add_visual(&mut self, visual_type: &str, default_title: &str) {
+        if self.doc.pages.is_empty() {
+            self.doc.pages.push(ReportPage {
+                name: "ReportSection1".into(),
+                display_name: "Página 1".into(),
+                width: 1280.0,
+                height: 720.0,
+                visuals: Vec::new(),
+            });
+            self.active_page = 0;
+        }
+        let seq = self.next_visual_seq;
+        self.next_visual_seq += 1;
+        let id = format!("user_v_{seq}");
+        let offset = ((seq % 6) as f32) * 28.0;
+        let (w, h) = match visual_type {
+            "card" | "gauge" => (260.0, 150.0),
+            "slicer" => (320.0, 130.0),
+            "multiRowCard" => (380.0, 140.0),
+            _ => (460.0, 300.0),
+        };
+        if let Some(page) = self.doc.pages.get_mut(self.active_page) {
+            page.visuals.push(VisualContainer {
+                id: id.clone(),
+                x: 40.0 + offset,
+                y: 40.0 + offset,
+                width: w,
+                height: h,
+                visual_type: visual_type.to_string(),
+                title: Some(format!("{default_title} {seq}")),
+                fields: Vec::new(),
+                bindings: VisualBindings::default(),
+                format: VisualFormat::default(),
+            });
+            self.selected_visual = Some(id);
+            self.view_mode = ViewMode::Report;
+        }
+    }
+
+    fn render_visual_inspector(&mut self, ui: &mut egui::Ui, field_tables: &[DataTable]) {
+        ui.label(egui::RichText::new("Agregar visual al lienzo:").small().strong());
+        ui.horizontal_wrapped(|ui| {
+            for item in VISUAL_CATALOG {
+                if ui
+                    .small_button(item.short_label)
+                    .on_hover_text(item.full_name)
+                    .clicked()
+                {
+                    self.add_visual(item.vtype, item.full_name);
+                }
+            }
+        });
+        ui.separator();
+
+        let mut delete_id: Option<String> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("viz_inspector_scroll")
+            .show(ui, |ui| {
+                if let Some(v) = self.doc.pages.get_mut(self.active_page).and_then(|p| {
+                    self.selected_visual
+                        .as_ref()
+                        .and_then(|id| p.visuals.iter_mut().find(|v| &v.id == id))
+                }) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Propiedades").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("🗑 Eliminar").clicked() {
+                                delete_id = Some(v.id.clone());
+                            }
+                        });
+                    });
+
+                    // Change visual type
+                    let current_name = VISUAL_CATALOG
+                        .iter()
+                        .find(|c| c.vtype == v.visual_type)
+                        .map(|c| c.short_label)
+                        .unwrap_or(&v.visual_type);
+                    egui::ComboBox::from_label("Tipo")
+                        .selected_text(current_name)
+                        .show_ui(ui, |ui| {
+                            for item in VISUAL_CATALOG {
+                                ui.selectable_value(
+                                    &mut v.visual_type,
+                                    item.vtype.to_string(),
+                                    item.short_label,
+                                );
+                            }
+                        });
+
+                    let mut title_buf = v.title.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Título:");
+                        if ui.text_edit_singleline(&mut title_buf).changed() {
+                            v.title = if title_buf.is_empty() {
+                                None
+                            } else {
+                                Some(title_buf)
+                            };
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Pozos de datos (Ejes / Filas / Columnas)").strong());
+
+                    // Eje X / Categoría
+                    role_single_picker(
+                        ui,
+                        "Eje X / Categoría",
+                        "x_axis",
+                        &mut v.bindings.x_axis,
+                        field_tables,
+                    );
+
+                    // Eje Y / Valores (with aggregation)
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Eje Y / Valores:").small().strong());
+                        if !field_tables.is_empty() {
+                            ui.menu_button("+ Agregar", |ui| {
+                                field_picker_menu(ui, field_tables, |qref| {
+                                    v.bindings.y_axis.push((qref, AggFunc::Sum));
+                                });
+                            });
+                        }
+                    });
+                    let mut remove_y: Option<usize> = None;
+                    for (i, (qref, func)) in v.bindings.y_axis.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("×").clicked() {
+                                remove_y = Some(i);
+                            }
+                            ui.label(egui::RichText::new(qref.as_str()).small());
+                            egui::ComboBox::from_id_salt(("agg", i))
+                                .width(85.0)
+                                .selected_text(func.label())
+                                .show_ui(ui, |ui| {
+                                    for a in AggFunc::ALL {
+                                        ui.selectable_value(func, a, a.label());
+                                    }
+                                });
+                        });
+                    }
+                    if let Some(i) = remove_y {
+                        v.bindings.y_axis.remove(i);
+                    }
+
+                    // Leyenda
+                    role_single_picker(
+                        ui,
+                        "Leyenda",
+                        "legend",
+                        &mut v.bindings.legend,
+                        field_tables,
+                    );
+
+                    // Filas (Tabla / Matriz)
+                    role_multi_picker(ui, "Filas", "rows", &mut v.bindings.rows, field_tables);
+
+                    // Columnas (Matriz)
+                    role_multi_picker(
+                        ui,
+                        "Columnas",
+                        "cols",
+                        &mut v.bindings.columns,
+                        field_tables,
+                    );
+
+                    // Formatting
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("🎨 Dar formato")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.checkbox(&mut v.format.show_title, "Mostrar título");
+                            ui.checkbox(&mut v.format.show_labels, "Mostrar etiquetas de datos");
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                for rgb in [
+                                    [17, 141, 255],
+                                    [230, 108, 55],
+                                    [18, 35, 158],
+                                    [107, 0, 123],
+                                    [22, 163, 74],
+                                ] {
+                                    let c = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(rect, 3.0, c);
+                                    if resp.clicked() {
+                                        v.format.accent_color = rgb;
+                                    }
+                                }
+                            });
+                        });
+                } else {
+                    ui.weak("Haz clic en un visual del lienzo para editar sus ejes y formato, o agrega uno arriba.");
+                }
+            });
+
+        if let Some(id) = delete_id {
+            if let Some(page) = self.doc.pages.get_mut(self.active_page) {
+                page.visuals.retain(|v| v.id != id);
+            }
+            self.selected_visual = None;
+        }
+    }
+
+    fn render_report_canvas(&mut self, ui: &mut egui::Ui) {
+        let Some(page) = self.doc.pages.get(self.active_page).cloned() else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Este archivo PBIX no contiene páginas de reporte.");
+            });
+            return;
+        };
+
+        let avail = ui.available_size();
+        let pad = 20.0;
+        let scale_x = ((avail.x - pad * 2.0) / page.width.max(1.0)).max(0.1);
+        let scale_y = ((avail.y - pad * 2.0) / page.height.max(1.0)).max(0.1);
+        let scale = scale_x.min(scale_y).min(1.2);
+
+        let canvas_size = egui::vec2(page.width * scale, page.height * scale);
+        let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
+        let origin = response.rect.center() - canvas_size * 0.5;
+        let page_rect = egui::Rect::from_min_size(origin, canvas_size);
+
+        // Page background
+        painter.rect_filled(page_rect, 4.0, egui::Color32::from_rgb(245, 246, 248));
+        painter.rect_stroke(
+            page_rect,
+            4.0,
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 204, 210)),
+            egui::StrokeKind::Outside,
+        );
+
+        let mut clicked_any = false;
+        let mut drag_updates: Vec<(String, egui::Vec2)> = Vec::new();
+        let mut resize_updates: Vec<(String, egui::Vec2)> = Vec::new();
+
+        for visual in &page.visuals {
+            let v_rect = egui::Rect::from_min_size(
+                origin + egui::vec2(visual.x * scale, visual.y * scale),
+                egui::vec2(visual.width * scale, visual.height * scale),
+            );
+            let is_selected = self.selected_visual.as_deref() == Some(&visual.id);
+
+            // Resize handle interaction (bottom-right corner)
+            let mut resizing = false;
+            if is_selected {
+                let h_rect =
+                    egui::Rect::from_min_max(v_rect.max - egui::vec2(12.0, 12.0), v_rect.max);
+                let h_resp = ui.interact(
+                    h_rect,
+                    response.id.with(("vis_resize", &visual.id)),
+                    egui::Sense::drag(),
+                );
+                if h_resp.dragged() {
+                    resize_updates.push((visual.id.clone(), h_resp.drag_delta() / scale));
+                    resizing = true;
+                }
+            }
+
+            if !resizing && visual.visual_type != "slicer" {
+                let v_resp = ui.interact(
+                    v_rect,
+                    response.id.with(("vis", &visual.id)),
+                    egui::Sense::click_and_drag(),
+                );
+                if v_resp.clicked() || v_resp.drag_started() {
+                    self.selected_visual = Some(visual.id.clone());
+                    clicked_any = true;
+                }
+                if v_resp.dragged() {
+                    drag_updates.push((visual.id.clone(), v_resp.drag_delta() / scale));
+                }
+            } else if visual.visual_type == "slicer" {
+                // Allow clicking header of slicer to select/drag without blocking pills
+                let hdr_rect = egui::Rect::from_min_size(
+                    v_rect.min,
+                    egui::vec2(v_rect.width(), 24.0 * scale.max(0.75)),
+                );
+                let v_resp = ui.interact(
+                    hdr_rect,
+                    response.id.with(("vis_hdr", &visual.id)),
+                    egui::Sense::click_and_drag(),
+                );
+                if v_resp.clicked() || v_resp.drag_started() {
+                    self.selected_visual = Some(visual.id.clone());
+                    clicked_any = true;
+                }
+                if v_resp.dragged() {
+                    drag_updates.push((visual.id.clone(), v_resp.drag_delta() / scale));
+                }
+            }
+
+            draw_visual(
+                ui,
+                &painter,
+                v_rect,
+                visual,
+                is_selected,
+                scale,
+                &self.loaded_tables,
+                &self.measures,
+                &mut self.active_filters,
+            );
+        }
+
+        if !drag_updates.is_empty() {
+            if let Some(p) = self.doc.pages.get_mut(self.active_page) {
+                for (id, delta) in drag_updates {
+                    if let Some(v) = p.visuals.iter_mut().find(|x| x.id == id) {
+                        v.x = (v.x + delta.x).clamp(0.0, (p.width - v.width).max(0.0));
+                        v.y = (v.y + delta.y).clamp(0.0, (p.height - v.height).max(0.0));
+                    }
+                }
+            }
+        }
+        if !resize_updates.is_empty() {
+            if let Some(p) = self.doc.pages.get_mut(self.active_page) {
+                for (id, delta) in resize_updates {
+                    if let Some(v) = p.visuals.iter_mut().find(|x| x.id == id) {
+                        v.width = (v.width + delta.x).clamp(120.0, p.width - v.x);
+                        v.height = (v.height + delta.y).clamp(70.0, p.height - v.y);
+                    }
+                }
+            }
+        }
+
+        if response.clicked() && !clicked_any {
+            self.selected_visual = None;
+        }
+    }
+
+    fn render_data_view(&mut self, ui: &mut egui::Ui) {
+        if self.loaded_tables.is_empty() {
+            ui.heading("Vista de Datos");
+            ui.separator();
+            ui.add_space(12.0);
+            ui.label("Aún no has cargado tablas de datos (CSV, Excel o manuales).");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("📄 Importar CSV...").clicked() {
+                    self.open_csv_dialog();
+                }
+                if ui.button("📊 Importar Excel...").clicked() {
+                    self.open_excel_dialog();
+                }
+                if ui.button("📝 Especificar datos...").clicked() {
+                    self.import_dialog = Some(ImportDialog::open_manual());
+                }
+            });
+            if !self.doc.tables.is_empty() {
+                ui.add_space(16.0);
+                ui.label(
+                    egui::RichText::new("Esquema detectado en el PBIX (solo metadatos):").strong(),
+                );
+                for table in &self.doc.tables {
+                    ui.group(|ui| {
+                        ui.label(egui::RichText::new(&table.name).strong());
+                        ui.horizontal_wrapped(|ui| {
+                            for col in &table.columns {
+                                ui.label(format!("[{col}]"));
+                            }
+                        });
+                    });
+                }
+            }
+            return;
+        }
+
+        // Table selector tabs
+        ui.horizontal(|ui| {
+            ui.heading("Datos");
+            ui.separator();
+            for (i, t) in self.loaded_tables.iter().enumerate() {
+                if ui
+                    .selectable_label(i == self.active_data_table, format!("🗂 {}", t.name))
+                    .clicked()
+                {
+                    self.active_data_table = i;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("💾 Exportar CSV...").clicked() {
+                    self.export_table_csv_dialog(self.active_data_table);
+                }
+                if ui.button("⚙ Transformar datos").clicked() {
+                    self.query_editor = Some(QueryEditor::new(
+                        self.queries.clone(),
+                        self.active_data_table,
+                    ));
+                }
+                if let Some(t) = self.loaded_tables.get(self.active_data_table) {
+                    ui.weak(format!("{} cols · {} filas", t.column_count(), t.row_count()));
+                }
+            });
+        });
+        ui.separator();
+
+        if let Some(table) = self.loaded_tables.get(self.active_data_table) {
+            render_table_grid(ui, table, None, false);
+        }
+    }
+
+    fn render_model_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        render_model_diagram(
+            ui,
+            ctx,
+            &mut self.model_state,
+            &self.loaded_tables,
+            &self.doc.tables,
+            &self.doc.entries,
+            &self.doc.warnings,
+        );
+    }
+
+    fn show_dax_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.dax_modal.take() else {
+            return;
+        };
+        let mut keep_open = true;
+        let title = match modal.kind {
+            DaxKind::Measure => format!("Nueva medida DAX — {}", modal.target_table),
+            DaxKind::Column => format!("Nueva columna calculada DAX — {}", modal.target_table),
+            DaxKind::Table => "Nueva tabla calculada DAX".to_string(),
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([560.0, 320.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Fórmula DAX (Nombre = Expresión):");
+                ui.add(
+                    egui::TextEdit::multiline(&mut modal.formula)
+                        .code_editor()
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                if let Some(err) = &modal.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                }
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Funciones DAX:").small().strong());
+                ui.horizontal_wrapped(|ui| {
+                    for hint in dax_function_hints() {
+                        if ui.small_button(*hint).clicked() {
+                            modal.formula.push_str(hint);
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("✔ Aplicar").clicked() {
+                        match modal.kind {
+                            DaxKind::Measure => match split_assignment(&modal.formula) {
+                                Ok((name, expr_src)) => match parse_dax(&expr_src) {
+                                    Ok(_) => {
+                                        self.measures.push(Measure {
+                                            table: modal.target_table.clone(),
+                                            name,
+                                            expression: expr_src,
+                                        });
+                                        keep_open = false;
+                                    }
+                                    Err(e) => modal.error = Some(e),
+                                },
+                                Err(e) => modal.error = Some(e),
+                            },
+                            DaxKind::Column => {
+                                let snapshot = self.loaded_tables.clone();
+                                if let Some(t) = self
+                                    .loaded_tables
+                                    .iter_mut()
+                                    .find(|t| t.name == modal.target_table)
+                                {
+                                    match add_calculated_column(
+                                        t,
+                                        &snapshot,
+                                        &self.measures,
+                                        &modal.formula,
+                                    ) {
+                                        Ok(_) => {
+                                            keep_open = false;
+                                        }
+                                        Err(e) => modal.error = Some(e),
+                                    }
+                                } else {
+                                    modal.error = Some(
+                                        "Esta tabla no tiene datos cargados en memoria (importa un CSV o Excel primero).".into(),
+                                    );
+                                }
+                            }
+                            DaxKind::Table => {
+                                match eval_calculated_table(
+                                    &self.loaded_tables,
+                                    &self.measures,
+                                    &modal.formula,
+                                ) {
+                                    Ok(new_table) => {
+                                        self.dax_tables.push(new_table);
+                                        self.apply_queries();
+                                        if !self.loaded_tables.is_empty() {
+                                            self.active_data_table = self.loaded_tables.len() - 1;
+                                            self.view_mode = ViewMode::Data;
+                                        }
+                                        keep_open = false;
+                                    }
+                                    Err(e) => modal.error = Some(e),
+                                }
+                            }
+                        }
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        keep_open = false;
+                    }
+                });
+            });
+
+        if keep_open {
+            self.dax_modal = Some(modal);
+        }
+    }
+}
+
+fn field_tables_first(loaded: &[Table], doc_tables: &[DataTable]) -> String {
+    loaded
+        .first()
+        .map(|t| t.name.clone())
+        .or_else(|| doc_tables.first().map(|t| t.name.clone()))
+        .unwrap_or_else(|| "Tabla".to_string())
+}
+
+fn field_picker_menu(
+    ui: &mut egui::Ui,
+    field_tables: &[DataTable],
+    mut on_pick: impl FnMut(String),
+) {
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .show(ui, |ui| {
+            for t in field_tables {
+                for c in &t.columns {
+                    let qref = format!("{}.{}", t.name, c);
+                    if ui.button(&qref).clicked() {
+                        on_pick(qref);
+                        ui.close_menu();
+                    }
+                }
+            }
+        });
+}
+
+fn role_single_picker(
+    ui: &mut egui::Ui,
+    label: &str,
+    _id_salt: &str,
+    slot: &mut Option<String>,
+    field_tables: &[DataTable],
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{label}:")).small().strong());
+        if let Some(current) = slot.clone() {
+            if ui.small_button("×").clicked() {
+                *slot = None;
+            }
+            ui.label(egui::RichText::new(current).small());
+        } else if !field_tables.is_empty() {
+            ui.menu_button("+ Asignar", |ui| {
+                field_picker_menu(ui, field_tables, |qref| *slot = Some(qref));
+            });
+        } else {
+            ui.weak("—");
+        }
+    });
+}
+
+fn role_multi_picker(
+    ui: &mut egui::Ui,
+    label: &str,
+    _id_salt: &str,
+    slots: &mut Vec<String>,
+    field_tables: &[DataTable],
+) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(format!("{label}:")).small().strong());
+        if !field_tables.is_empty() {
+            ui.menu_button("+ Agregar", |ui| {
+                field_picker_menu(ui, field_tables, |qref| {
+                    if !slots.contains(&qref) {
+                        slots.push(qref);
+                    }
+                });
+            });
+        }
+    });
+    let mut remove_idx: Option<usize> = None;
+    for (i, item) in slots.iter().enumerate() {
+        ui.horizontal(|ui| {
+            if ui.small_button("×").clicked() {
+                remove_idx = Some(i);
+            }
+            ui.label(egui::RichText::new(item).small());
+        });
+    }
+    if let Some(i) = remove_idx {
+        slots.remove(i);
+    }
+}
