@@ -65,14 +65,17 @@ pub fn draw_visual(
     };
     painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
 
-    // Resize handle on selected visual
-    if is_selected {
-        let h_rect = egui::Rect::from_min_max(
-            rect.max - egui::vec2(10.0, 10.0),
-            rect.max,
-        );
-        painter.rect_filled(h_rect, 1.0, egui::Color32::from_rgb(242, 200, 17));
-    }
+    // Resize handle on bottom-right corner
+    let handle_color = if is_selected {
+        egui::Color32::from_rgb(242, 200, 17)
+    } else {
+        egui::Color32::from_rgb(195, 200, 208)
+    };
+    let h_rect = egui::Rect::from_min_max(
+        rect.max - egui::vec2(12.0, 12.0),
+        rect.max,
+    );
+    painter.rect_filled(h_rect, 2.0, handle_color);
 
     let mut top_pad = 8.0;
     if visual.format.show_title {
@@ -121,7 +124,7 @@ pub fn draw_visual(
         }
         "gauge" => draw_gauge(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
         "scatterChart" => draw_scatter(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
-        "tableEx" | "matrix" => draw_table(painter, body, visual, scale, loaded_tables, relationships, filters),
+        "tableEx" | "matrix" => draw_table(painter, body, visual, scale, loaded_tables, measures, relationships, filters),
         "slicer" => draw_slicer(ui, painter, body, visual, scale, loaded_tables, filters, accent),
         "filledMap" | "map" => draw_map(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
         _ => {
@@ -818,31 +821,47 @@ fn draw_table(
     visual: &VisualContainer,
     scale: f32,
     tables: &[Table],
+    measures: &[Measure],
     relationships: &[Relationship],
     filters: &ActiveFilters,
 ) {
-    let mut cols: Vec<String> = visual.bindings.rows.clone();
-    for (y, _) in &visual.bindings.y_axis {
-        if !cols.contains(y) {
-            cols.push(y.clone());
+    let mut cols: Vec<String> = Vec::new();
+    let push_unique = |cols: &mut Vec<String>, s: &str| {
+        if !cols.iter().any(|c| c == s) {
+            cols.push(s.to_string());
         }
+    };
+    if let Some(x) = &visual.bindings.x_axis {
+        push_unique(&mut cols, x);
+    }
+    for r in &visual.bindings.rows {
+        push_unique(&mut cols, r);
+    }
+    for c in &visual.bindings.columns {
+        push_unique(&mut cols, c);
+    }
+    for (y, _) in &visual.bindings.y_axis {
+        push_unique(&mut cols, y);
     }
     if cols.is_empty() {
-        cols = visual.fields.clone();
+        for f in &visual.fields {
+            push_unique(&mut cols, f);
+        }
     }
     if cols.is_empty() {
         painter.text(
             body.center(),
             egui::Align2::CENTER_CENTER,
-            "Asigna campos en Filas / Valores",
-            egui::FontId::proportional(11.0),
+            "Asigna campos en Eje X, Eje Y, Filas o Columnas",
+            egui::FontId::proportional(11.5),
             egui::Color32::from_gray(130),
         );
         return;
     }
 
-    let font = egui::FontId::proportional((10.5 * scale).clamp(8.5, 12.5));
-    let col_w = body.width() / cols.len() as f32;
+    let font = egui::FontId::proportional((11.0 * scale).clamp(9.0, 13.0));
+    let col_w = (body.width() / cols.len() as f32).max(36.0);
+    let max_chars = ((col_w - 8.0) / 6.3).floor().max(6.0) as usize;
 
     // Header row
     for (ci, c) in cols.iter().enumerate() {
@@ -850,40 +869,68 @@ fn draw_table(
         painter.text(
             egui::pos2(body.min.x + ci as f32 * col_w + 4.0, body.min.y + 2.0),
             egui::Align2::LEFT_TOP,
-            truncate(label, 12),
+            truncate(label, max_chars),
             font.clone(),
             egui::Color32::from_rgb(35, 39, 46),
         );
     }
     painter.line_segment(
         [
-            egui::pos2(body.min.x, body.min.y + 18.0),
-            egui::pos2(body.max.x, body.min.y + 18.0),
+            egui::pos2(body.min.x, body.min.y + 19.0),
+            egui::pos2(body.max.x, body.min.y + 19.0),
         ],
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(17, 141, 255)),
+        egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(17, 141, 255)),
     );
 
-    // Try real rows from first matching loaded table
+    // Resolve columns and measures
     let resolved: Vec<Option<(&Table, usize)>> =
         cols.iter().map(|c| resolve_col(tables, c)).collect();
-    if let Some(Some((first_t, _))) = resolved.iter().find(|x| x.is_some()) {
+    let first_t = resolved
+        .iter()
+        .find_map(|x| x.map(|(t, _)| t))
+        .or_else(|| {
+            cols.iter().find_map(|c| {
+                let m = find_measure(measures, c)?;
+                tables.iter().find(|t| t.name == m.table)
+            })
+        });
+
+    if let Some(first_t) = first_t {
         let rows = filtered_row_indices(first_t, tables, relationships, filters);
-        let max_rows = ((body.height() - 22.0) / 17.0).floor().max(0.0) as usize;
+        let max_rows = ((body.height() - 23.0) / 18.0).floor().max(0.0) as usize;
         for (ri, &row_idx) in rows.iter().take(max_rows).enumerate() {
-            let y = body.min.y + 22.0 + ri as f32 * 17.0;
-            for (ci, res) in resolved.iter().enumerate() {
-                let text = match res {
-                    Some((t, col_i)) if t.name == first_t.name => {
-                        t.columns[*col_i].values[row_idx].display()
+            let y = body.min.y + 23.0 + ri as f32 * 18.0;
+            for (ci, c_name) in cols.iter().enumerate() {
+                let text = if let Some(m) = find_measure(measures, c_name) {
+                    let v = eval_measure_for_filters(
+                        m,
+                        tables,
+                        measures,
+                        relationships,
+                        filters,
+                        Some((&first_t.name, &[row_idx])),
+                    )
+                    .unwrap_or(0.0);
+                    format_float(v)
+                } else if let Some((t, col_i)) = resolved[ci] {
+                    if t.name == first_t.name {
+                        t.columns[col_i].values[row_idx].display()
+                    } else if let Some(rel_val) =
+                        lookup_related_value(first_t, row_idx, t, col_i, relationships)
+                    {
+                        rel_val.display()
+                    } else {
+                        "—".into()
                     }
-                    _ => "—".into(),
+                } else {
+                    "—".into()
                 };
                 painter.text(
                     egui::pos2(body.min.x + ci as f32 * col_w + 4.0, y),
                     egui::Align2::LEFT_TOP,
-                    truncate(&text, 14),
+                    truncate(&text, max_chars),
                     font.clone(),
-                    egui::Color32::from_gray(80),
+                    egui::Color32::from_gray(70),
                 );
             }
         }
@@ -896,6 +943,33 @@ fn draw_table(
             egui::Color32::from_gray(120),
         );
     }
+}
+
+fn lookup_related_value<'a>(
+    src_t: &'a Table,
+    src_row: usize,
+    dst_t: &'a Table,
+    dst_col: usize,
+    relationships: &[Relationship],
+) -> Option<&'a Value> {
+    let (src_key_name, dst_key_name) = relationships.iter().find_map(|rel| {
+        if rel.from_table == src_t.name && rel.to_table == dst_t.name {
+            Some((rel.from_col.as_str(), rel.to_col.as_str()))
+        } else if rel.to_table == src_t.name && rel.from_table == dst_t.name {
+            Some((rel.to_col.as_str(), rel.from_col.as_str()))
+        } else {
+            None
+        }
+    })?;
+    let sk = src_t.column_index(src_key_name)?;
+    let dk = dst_t.column_index(dst_key_name)?;
+    let key = src_t.columns[sk].values[src_row].display();
+    for r in 0..dst_t.row_count() {
+        if dst_t.columns[dk].values[r].display() == key {
+            return Some(&dst_t.columns[dst_col].values[r]);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

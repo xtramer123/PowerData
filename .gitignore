@@ -1,7 +1,9 @@
 # Artefactos de compilación de Rust / Cargo
 /target/
+/.agents/
 **/*.rs.bk
 *.pdb
+*.json
 
 # Archivos de respaldo, temporales y de prueba
 *.bak
@@ -11,7 +13,8 @@
 *.csv
 *~
 
-# Entornos e IDEs
+# Entornos, agentes e IDEs
+.agents/
 .vscode/
 .idea/
 *.iml
