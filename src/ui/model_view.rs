@@ -146,7 +146,7 @@ pub fn render_model_diagram(
             .default_open(true)
             .show(ui, |ui| {
                 for w in warnings {
-                    ui.colored_label(egui::Color32::from_rgb(242, 200, 17), format!("⚠ {w}"));
+                    ui.colored_label(warn_color(ui), format!("⚠ {w}"));
                 }
                 ui.horizontal_wrapped(|ui| {
                     for e in pbix_entries {
@@ -162,6 +162,30 @@ pub fn render_model_diagram(
             ui.label("No hay tablas en el modelo. Usa 'Obtener datos' para importar un CSV o Excel.");
         });
         return None;
+    }
+
+    if tables.len() >= 2 {
+        let unlinked: Vec<&str> = tables
+            .iter()
+            .filter(|t| {
+                !state
+                    .relationships
+                    .iter()
+                    .any(|r| r.from_table == t.name || r.to_table == t.name)
+            })
+            .map(|t| t.name)
+            .collect();
+        if state.relationships.is_empty() {
+            ui.colored_label(
+                warn_color(ui),
+                "⚠ No hay relación entre las tablas del modelo. Usa '🔗 + Nueva relación' o haz clic derecho sobre una tabla.",
+            );
+        } else if !unlinked.is_empty() {
+            ui.colored_label(
+                warn_color(ui),
+                format!("⚠ Tablas sin relación: {}", unlinked.join(", ")),
+            );
+        }
     }
 
     // Allocate canvas area
@@ -509,6 +533,40 @@ pub fn render_model_diagram(
                         }
                     });
 
+                // Check if the selected columns actually share matching values
+                if let (Some(lt), Some(rt)) = (
+                    loaded_tables.iter().find(|t| t.name == modal.from_table),
+                    loaded_tables.iter().find(|t| t.name == modal.to_table),
+                ) {
+                    if let (Some(li), Some(ri)) = (
+                        lt.column_index(&modal.from_col),
+                        rt.column_index(&modal.to_col),
+                    ) {
+                        let right_set: std::collections::HashSet<String> = rt.columns[ri]
+                            .values
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .map(|v| v.display())
+                            .collect();
+                        let matches = lt.columns[li]
+                            .values
+                            .iter()
+                            .filter(|v| !v.is_null() && right_set.contains(&v.display()))
+                            .count();
+                        if matches == 0 {
+                            ui.colored_label(
+                                warn_color(ui),
+                                "⚠ Advertencia: no hay relación (0 valores coincidentes) entre estas columnas.",
+                            );
+                        } else {
+                            ui.colored_label(
+                                ok_color(ui),
+                                format!("✔ {matches} coincidencias encontradas entre columnas."),
+                            );
+                        }
+                    }
+                }
+
                 ui.separator();
                 let valid = modal.from_table != modal.to_table
                     && !modal.from_col.is_empty()
@@ -536,6 +594,22 @@ pub fn render_model_diagram(
     }
 
     action
+}
+
+fn warn_color(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(250, 204, 21)
+    } else {
+        egui::Color32::from_rgb(165, 90, 0)
+    }
+}
+
+fn ok_color(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(100, 210, 130)
+    } else {
+        egui::Color32::from_rgb(21, 128, 61)
+    }
 }
 
 fn connection_points(a: egui::Rect, b: egui::Rect) -> (egui::Pos2, egui::Pos2) {

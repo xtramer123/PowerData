@@ -1,9 +1,10 @@
 use encoding_rs::{UTF_16LE, UTF_8};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
-use zip::ZipArchive;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 #[derive(Debug, Clone)]
 pub struct PbixDocument {
@@ -102,6 +103,160 @@ pub struct VisualContainer {
 pub struct DataTable {
     pub name: String,
     pub columns: Vec<String>,
+}
+
+pub fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.push(0xFF);
+    out.push(0xFE);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Checks if a `.pbix` archive contains an embedded full PowerData project JSON.
+pub fn read_embedded_project(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let bytes = read_zip_entry(&mut archive, "PowerData/project.json").ok()?;
+    String::from_utf8(bytes).ok()
+}
+
+/// Saves a complete `.pbix` ZIP archive with Power BI `Report/Layout`, `DataModelSchema`,
+/// and the full embedded `PowerData/project.json` (all tables, rows, measures & relationships).
+pub fn save_pbix_archive(
+    path: &Path,
+    pages: &[ReportPage],
+    tables: &[DataTable],
+    project_json: &str,
+) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("No se pudo crear el .pbix: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    // 1. [Content_Types].xml
+    let content_types = r#"<?xml version="1.0" encoding="utf-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/contenttypes">
+  <Default Extension="json" ContentType="application/json" />
+  <Override PartName="/Report/Layout" ContentType="application/json" />
+  <Override PartName="/DataModelSchema" ContentType="application/json" />
+</Types>"#;
+    zip.start_file("[Content_Types].xml", opts)
+        .map_err(|e| format!("Error ZIP: {e}"))?;
+    zip.write_all(content_types.as_bytes())
+        .map_err(|e| format!("Error escribiendo [Content_Types].xml: {e}"))?;
+
+    // 2. Report/Layout (UTF-16LE BOM JSON)
+    let sections: Vec<Value> = pages
+        .iter()
+        .map(|p| {
+            let vcs: Vec<Value> = p
+                .visuals
+                .iter()
+                .map(|v| {
+                    let mut projections = serde_json::Map::new();
+                    if let Some(x) = &v.bindings.x_axis {
+                        projections.insert("Category".into(), json!([{ "queryRef": x }]));
+                    }
+                    if !v.bindings.y_axis.is_empty() {
+                        let ys: Vec<Value> = v
+                            .bindings
+                            .y_axis
+                            .iter()
+                            .map(|(q, _)| json!({ "queryRef": q }))
+                            .collect();
+                        projections.insert("Values".into(), Value::Array(ys));
+                    }
+                    if let Some(l) = &v.bindings.legend {
+                        projections.insert("Series".into(), json!([{ "queryRef": l }]));
+                    }
+                    if !v.bindings.rows.is_empty() {
+                        let rs: Vec<Value> = v
+                            .bindings
+                            .rows
+                            .iter()
+                            .map(|q| json!({ "queryRef": q }))
+                            .collect();
+                        projections.insert("Rows".into(), Value::Array(rs));
+                    }
+                    if !v.bindings.columns.is_empty() {
+                        let cs: Vec<Value> = v
+                            .bindings
+                            .columns
+                            .iter()
+                            .map(|q| json!({ "queryRef": q }))
+                            .collect();
+                        projections.insert("Columns".into(), Value::Array(cs));
+                    }
+                    let mut sv = json!({
+                        "visualType": v.visual_type,
+                        "projections": projections,
+                    });
+                    if let Some(title) = &v.title {
+                        sv.as_object_mut().unwrap().insert(
+                            "vcObjects".into(),
+                            json!({
+                                "title": [{
+                                    "properties": {
+                                        "text": {
+                                            "expr": { "Literal": { "Value": format!("'{title}'") } }
+                                        }
+                                    }
+                                }]
+                            }),
+                        );
+                    }
+                    let cfg = json!({
+                        "name": v.id,
+                        "singleVisual": sv,
+                    });
+                    json!({
+                        "x": v.x,
+                        "y": v.y,
+                        "width": v.width,
+                        "height": v.height,
+                        "config": cfg.to_string(),
+                    })
+                })
+                .collect();
+            json!({
+                "name": p.name,
+                "displayName": p.display_name,
+                "width": p.width,
+                "height": p.height,
+                "visualContainers": vcs,
+            })
+        })
+        .collect();
+    let layout_json = json!({ "sections": sections }).to_string();
+    zip.start_file("Report/Layout", opts)
+        .map_err(|e| format!("Error ZIP: {e}"))?;
+    zip.write_all(&encode_utf16le_bom(&layout_json))
+        .map_err(|e| format!("Error escribiendo Report/Layout: {e}"))?;
+
+    // 3. DataModelSchema (UTF-16LE BOM JSON)
+    let schema_tables: Vec<Value> = tables
+        .iter()
+        .map(|t| {
+            let cols: Vec<Value> = t.columns.iter().map(|c| json!({ "name": c })).collect();
+            json!({ "name": t.name, "columns": cols })
+        })
+        .collect();
+    let schema_json = json!({ "model": { "tables": schema_tables } }).to_string();
+    zip.start_file("DataModelSchema", opts)
+        .map_err(|e| format!("Error ZIP: {e}"))?;
+    zip.write_all(&encode_utf16le_bom(&schema_json))
+        .map_err(|e| format!("Error escribiendo DataModelSchema: {e}"))?;
+
+    // 4. PowerData/project.json (lossless multi-table project data)
+    zip.start_file("PowerData/project.json", opts)
+        .map_err(|e| format!("Error ZIP: {e}"))?;
+    zip.write_all(project_json.as_bytes())
+        .map_err(|e| format!("Error escribiendo PowerData/project.json: {e}"))?;
+
+    zip.finish().map_err(|e| format!("Error finalizando .pbix: {e}"))?;
+    Ok(())
 }
 
 /// Decodes Power BI internal JSON files, which are commonly UTF-16LE (with or without BOM)
@@ -590,6 +745,47 @@ mod tests {
         assert_eq!(pages[0].visuals.len(), 1);
         assert_eq!(pages[0].visuals[0].visual_type, "card");
         assert_eq!(pages[0].visuals[0].fields, vec!["Ventas.Total"]);
+    }
+
+    #[test]
+    fn saves_and_reads_pbix_archive_roundtrip() {
+        let path = std::env::temp_dir().join("powerdata_test_roundtrip.pbix");
+        let pages = vec![ReportPage {
+            name: "ReportSection1".into(),
+            display_name: "Resumen".into(),
+            width: 1280.0,
+            height: 720.0,
+            visuals: vec![VisualContainer {
+                id: "v1".into(),
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                height: 180.0,
+                visual_type: "card".into(),
+                title: Some("Total Ventas".into()),
+                fields: vec!["Ventas.Total".into()],
+                bindings: VisualBindings {
+                    y_axis: vec![("Ventas.Total".into(), AggFunc::Sum)],
+                    ..Default::default()
+                },
+                format: VisualFormat::default(),
+            }],
+        }];
+        let tables = vec![DataTable {
+            name: "Ventas".into(),
+            columns: vec!["Producto".into(), "Total".into()],
+        }];
+        let project_json = r#"{"version":1,"file_name":"test.pbix"}"#;
+        save_pbix_archive(&path, &pages, &tables, project_json).unwrap();
+
+        let loaded = PbixDocument::from_file(&path).unwrap();
+        assert_eq!(loaded.pages.len(), 1);
+        assert_eq!(loaded.pages[0].display_name, "Resumen");
+        assert_eq!(loaded.tables.len(), 1);
+        assert_eq!(loaded.tables[0].name, "Ventas");
+        assert_eq!(read_embedded_project(&path).as_deref(), Some(project_json));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 

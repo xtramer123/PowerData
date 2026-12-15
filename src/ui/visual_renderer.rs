@@ -388,14 +388,138 @@ fn compute_series(
     Some(out)
 }
 
-fn sample_series() -> Vec<(String, f64)> {
-    vec![
-        ("Ene".into(), 42.0),
-        ("Feb".into(), 68.0),
-        ("Mar".into(), 55.0),
-        ("Abr".into(), 84.0),
-        ("May".into(), 61.0),
-    ]
+/// Computes `(legend_keys, Vec<(x_category, values_per_legend_key)>)` when `visual.bindings.legend` is set.
+#[allow(clippy::type_complexity)]
+fn compute_legend_series(
+    visual: &VisualContainer,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+) -> Option<(Vec<String>, Vec<(String, Vec<f64>)>)> {
+    let leg_ref = visual.bindings.legend.as_deref()?;
+    let x_ref = visual
+        .bindings
+        .x_axis
+        .as_deref()
+        .or_else(|| visual.bindings.rows.first().map(String::as_str))?;
+    let (t, x_idx) = resolve_col(tables, x_ref)?;
+    let (lt, leg_idx) = resolve_col(tables, leg_ref)?;
+    let rows = filtered_row_indices(t, tables, relationships, filters);
+
+    let y_binding = visual.bindings.y_axis.first();
+    let measure = y_binding.and_then(|(yr, _)| find_measure(measures, yr));
+    let y_info = y_binding.and_then(|(yr, func)| {
+        resolve_col(tables, yr).and_then(|(yt, yi)| {
+            if yt.name == t.name {
+                Some((yi, *func))
+            } else {
+                None
+            }
+        })
+    });
+
+    let mut legend_keys: Vec<String> = Vec::new();
+    let mut grid: BTreeMap<String, HashMap<String, Vec<usize>>> = BTreeMap::new();
+
+    for r in rows {
+        let x_key = t.columns[x_idx].values[r].display();
+        let l_key = if lt.name == t.name {
+            lt.columns[leg_idx].values[r].display()
+        } else {
+            lookup_related_value(t, r, lt, leg_idx, relationships)
+                .map(Value::display)
+                .unwrap_or_else(|| "—".into())
+        };
+        if !legend_keys.contains(&l_key) && legend_keys.len() < 6 {
+            legend_keys.push(l_key.clone());
+        }
+        if legend_keys.contains(&l_key) {
+            grid.entry(x_key)
+                .or_default()
+                .entry(l_key)
+                .or_default()
+                .push(r);
+        }
+    }
+
+    if legend_keys.is_empty() {
+        return None;
+    }
+
+    let mut series: Vec<(String, Vec<f64>)> = Vec::new();
+    for (x_key, by_leg) in grid.into_iter().take(12) {
+        let mut vals = Vec::with_capacity(legend_keys.len());
+        for lk in &legend_keys {
+            let v = if let Some(r_idx) = by_leg.get(lk) {
+                if let Some(m) = measure {
+                    eval_measure_for_filters(
+                        m,
+                        tables,
+                        measures,
+                        relationships,
+                        filters,
+                        Some((&t.name, r_idx)),
+                    )
+                    .unwrap_or(0.0)
+                } else {
+                    let func = y_info.map(|(_, f)| f).unwrap_or(AggFunc::Count);
+                    let cell_vals: Vec<&Value> = match y_info {
+                        Some((yi, _)) => r_idx.iter().map(|&r| &t.columns[yi].values[r]).collect(),
+                        None => r_idx.iter().map(|&r| &t.columns[x_idx].values[r]).collect(),
+                    };
+                    aggregate_values(&cell_vals, func)
+                }
+            } else {
+                0.0
+            };
+            vals.push(v);
+        }
+        series.push((x_key, vals));
+    }
+
+    Some((legend_keys, series))
+}
+
+fn draw_legend_strip(
+    painter: &egui::Painter,
+    body: egui::Rect,
+    legend_keys: &[String],
+    scale: f32,
+) -> egui::Rect {
+    let strip_h = 18.0;
+    let mut x = body.min.x + 2.0;
+    let y = body.min.y + 4.0;
+    let font = egui::FontId::proportional((9.5 * scale).clamp(8.0, 11.5));
+    for (li, key) in legend_keys.iter().enumerate() {
+        let col = PALETTE[li % PALETTE.len()];
+        let box_rect = egui::Rect::from_min_size(egui::pos2(x, y + 1.0), egui::vec2(9.0, 9.0));
+        painter.rect_filled(box_rect, 2.0, col);
+        let text = truncate(key, 12);
+        let approx_w = text.chars().count() as f32 * 5.8 + 18.0;
+        if x + approx_w > body.max.x {
+            break;
+        }
+        painter.text(
+            egui::pos2(x + 12.0, y + 5.5),
+            egui::Align2::LEFT_CENTER,
+            text,
+            font.clone(),
+            egui::Color32::from_gray(70),
+        );
+        x += approx_w;
+    }
+    egui::Rect::from_min_max(egui::pos2(body.min.x, body.min.y + strip_h), body.max)
+}
+
+fn draw_empty_hint(painter: &egui::Painter, body: egui::Rect, scale: f32, msg: &str) {
+    painter.text(
+        body.center(),
+        egui::Align2::CENTER_CENTER,
+        msg,
+        egui::FontId::proportional((11.0 * scale).clamp(9.0, 13.0)),
+        egui::Color32::from_gray(135),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -423,7 +547,7 @@ fn draw_card(
             let res = aggregate_values(&vals, *func);
             (format_float(res), format!("{} ({})", func.label(), y_ref))
         } else {
-            ("123.4K".into(), y_ref.clone())
+            ("—".into(), y_ref.clone())
         }
     } else {
         ("—".into(), "Asigna un campo en Eje Y / Valores".into())
@@ -466,7 +590,7 @@ fn draw_multi_card(
                     let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
                     (y_ref.clone(), format_float(aggregate_values(&vals, *func)))
                 } else {
-                    (y_ref.clone(), "42.5K".into())
+                    (y_ref.clone(), "—".into())
                 }
             })
             .collect()
@@ -510,19 +634,72 @@ fn draw_column_chart(
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
+    if let Some((leg_keys, grouped)) = compute_legend_series(visual, tables, measures, relationships, filters) {
+        if grouped.is_empty() {
+            return;
+        }
+        let area = draw_legend_strip(painter, body, &leg_keys, scale);
+        let label_h = 18.0;
+        let plot = egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, (area.max.y - label_h).max(area.min.y + 16.0)));
+        painter.line_segment([plot.left_bottom(), plot.right_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
+        let max_v = grouped
+            .iter()
+            .flat_map(|(_, vs)| vs.iter().copied())
+            .fold(1.0_f64, f64::max)
+            .max(1.0);
+        let slot_w = plot.width() / grouped.len() as f32;
+        let n_leg = leg_keys.len().max(1) as f32;
+        let sub_w = ((slot_w * 0.78) / n_leg).clamp(3.0, 28.0);
+
+        for (i, (lbl, vals)) in grouped.iter().enumerate() {
+            let group_w = sub_w * n_leg;
+            let start_x = plot.min.x + (i as f32 + 0.5) * slot_w - group_w * 0.5;
+            for (li, &val) in vals.iter().enumerate() {
+                let bh = if val > 0.0 {
+                    (((val / max_v) as f32) * (plot.height() - 14.0).max(4.0)).max(2.0)
+                } else {
+                    0.0
+                };
+                let x0 = start_x + li as f32 * sub_w;
+                let b_rect = egui::Rect::from_min_max(
+                    egui::pos2(x0, plot.max.y - bh),
+                    egui::pos2((x0 + sub_w - 1.0).max(x0 + 2.0), plot.max.y),
+                );
+                painter.rect_filled(b_rect, 2.0, PALETTE[li % PALETTE.len()]);
+            }
+            let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
+            painter.text(
+                egui::pos2(cx, area.max.y),
+                egui::Align2::CENTER_BOTTOM,
+                truncate(lbl, 9),
+                egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
+                egui::Color32::from_gray(100),
+            );
+        }
+        return;
+    }
+
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para graficar");
+        return;
+    };
     if data.is_empty() {
         return;
     }
     let label_h = 18.0;
-    let plot = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, body.max.y - label_h));
+    let plot = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, (body.max.y - label_h).max(body.min.y + 16.0)));
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
     let max_v = data.iter().map(|(_, v)| *v).fold(1.0_f64, f64::max).max(1.0);
     let slot_w = plot.width() / data.len() as f32;
-    let bar_w = (slot_w * 0.62).max(6.0);
+    let bar_w = (slot_w * 0.62).clamp(3.0, 56.0).min((slot_w - 2.0).max(2.0));
 
     for (i, (lbl, val)) in data.iter().enumerate() {
         let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
-        let bh = ((val / max_v) as f32) * (plot.height() - 14.0).max(4.0);
+        let bh = if *val > 0.0 {
+            (((val / max_v) as f32) * (plot.height() - 14.0).max(4.0)).max(2.0)
+        } else {
+            0.0
+        };
         let b_rect = egui::Rect::from_min_max(
             egui::pos2(cx - bar_w * 0.5, plot.max.y - bh),
             egui::pos2(cx + bar_w * 0.5, plot.max.y),
@@ -559,19 +736,74 @@ fn draw_bar_chart(
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
+    if let Some((leg_keys, grouped)) = compute_legend_series(visual, tables, measures, relationships, filters) {
+        if grouped.is_empty() {
+            return;
+        }
+        let area = draw_legend_strip(painter, body, &leg_keys, scale);
+        let lbl_w = (area.width() * 0.25).clamp(42.0, 96.0);
+        let plot = egui::Rect::from_min_max(egui::pos2(area.min.x + lbl_w, area.min.y), area.max);
+        painter.line_segment([plot.left_top(), plot.left_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
+        let max_v = grouped
+            .iter()
+            .flat_map(|(_, vs)| vs.iter().copied())
+            .fold(1.0_f64, f64::max)
+            .max(1.0);
+        let slot_h = plot.height() / grouped.len() as f32;
+        let n_leg = leg_keys.len().max(1) as f32;
+        let sub_h = ((slot_h * 0.78) / n_leg).clamp(2.5, 22.0);
+        let bar_area_w = (plot.width() - 42.0).max(8.0);
+
+        for (i, (lbl, vals)) in grouped.iter().enumerate() {
+            let group_h = sub_h * n_leg;
+            let start_y = plot.min.y + (i as f32 + 0.5) * slot_h - group_h * 0.5;
+            for (li, &val) in vals.iter().enumerate() {
+                let bw = if val > 0.0 {
+                    (((val / max_v) as f32) * bar_area_w).max(2.0)
+                } else {
+                    0.0
+                };
+                let y0 = start_y + li as f32 * sub_h;
+                let b_rect = egui::Rect::from_min_max(
+                    egui::pos2(plot.min.x, y0),
+                    egui::pos2(plot.min.x + bw, (y0 + sub_h - 1.0).max(y0 + 2.0)),
+                );
+                painter.rect_filled(b_rect, 2.0, PALETTE[li % PALETTE.len()]);
+            }
+            let cy = plot.min.y + (i as f32 + 0.5) * slot_h;
+            painter.text(
+                egui::pos2(plot.min.x - 4.0, cy),
+                egui::Align2::RIGHT_CENTER,
+                truncate(lbl, 11),
+                egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
+                egui::Color32::from_gray(90),
+            );
+        }
+        return;
+    }
+
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para graficar");
+        return;
+    };
     if data.is_empty() {
         return;
     }
-    let lbl_w = (body.width() * 0.25).clamp(40.0, 95.0);
+    let lbl_w = (body.width() * 0.25).clamp(42.0, 96.0);
     let plot = egui::Rect::from_min_max(egui::pos2(body.min.x + lbl_w, body.min.y), body.max);
+    painter.line_segment([plot.left_top(), plot.left_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
     let max_v = data.iter().map(|(_, v)| *v).fold(1.0_f64, f64::max).max(1.0);
     let slot_h = plot.height() / data.len() as f32;
-    let bar_h = (slot_h * 0.6).max(6.0);
+    let bar_h = (slot_h * 0.65).clamp(3.0, 32.0).min((slot_h - 2.0).max(2.0));
+    let bar_area_w = (plot.width() - 44.0).max(8.0);
 
     for (i, (lbl, val)) in data.iter().enumerate() {
         let cy = plot.min.y + (i as f32 + 0.5) * slot_h;
-        let bw = ((val / max_v) as f32) * (plot.width() - 32.0).max(4.0);
+        let bw = if *val > 0.0 {
+            (((val / max_v) as f32) * bar_area_w).max(2.0)
+        } else {
+            0.0
+        };
         let b_rect = egui::Rect::from_min_max(
             egui::pos2(plot.min.x, cy - bar_h * 0.5),
             egui::pos2(plot.min.x + bw, cy + bar_h * 0.5),
@@ -609,7 +841,10 @@ fn draw_line_chart(
     accent: egui::Color32,
     filled: bool,
 ) {
-    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para graficar");
+        return;
+    };
     if data.len() < 2 {
         return;
     }
@@ -667,7 +902,10 @@ fn draw_pie_chart(
     filters: &ActiveFilters,
     donut: bool,
 ) {
-    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(sample_series);
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para graficar");
+        return;
+    };
     let total: f64 = data.iter().map(|(_, v)| (*v).max(0.0)).sum();
     if total <= 0.0 {
         return;
@@ -726,7 +964,7 @@ fn draw_gauge(
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    let val = visual
+    let Some(val) = visual
         .bindings
         .y_axis
         .first()
@@ -737,7 +975,10 @@ fn draw_gauge(
                 aggregate_values(&vals, *func)
             })
         })
-        .unwrap_or(68.0);
+    else {
+        draw_empty_hint(painter, body, scale, "Asigna un campo numérico en Eje Y");
+        return;
+    };
 
     let radius = (body.height().min(body.width() * 0.5) * 0.78).max(18.0);
     let center = egui::pos2(body.center().x, body.max.y - 18.0);
@@ -800,10 +1041,11 @@ fn draw_scatter(
             vec![]
         }
     } else {
-        vec![(10.0, 20.0), (25.0, 45.0), (40.0, 35.0), (65.0, 75.0), (80.0, 60.0), (50.0, 82.0)]
+        vec![]
     };
 
     if pts.is_empty() {
+        draw_empty_hint(painter, body, 1.0, "Asigna columnas numéricas en Eje X y Eje Y");
         return;
     }
     let max_x = pts.iter().map(|p| p.0).fold(1.0_f64, f64::max).max(1.0);
@@ -1012,8 +1254,12 @@ fn draw_slicer(
         }
         set
     } else {
-        vec!["2023".into(), "2024".into(), "Norte".into(), "Sur".into()]
+        Vec::new()
     };
+    if unique_vals.is_empty() {
+        draw_empty_hint(painter, body, scale, "Sin valores en la columna seleccionada");
+        return;
+    }
 
     let mut x = body.min.x + 2.0;
     let mut y = body.min.y + 4.0;
@@ -1068,6 +1314,74 @@ fn draw_slicer(
     }
 }
 
+fn project_lon_lat(rect: egui::Rect, lon: f32, lat: f32) -> egui::Pos2 {
+    let nx = ((lon + 170.0) / 350.0).clamp(0.02, 0.98);
+    let ny = ((76.0 - lat) / 134.0).clamp(0.03, 0.97);
+    egui::pos2(rect.min.x + rect.width() * nx, rect.min.y + rect.height() * ny)
+}
+
+fn normalize_geo_name(s: &str) -> String {
+    s.trim()
+        .to_lowercase()
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u")
+        .replace('ü', "u")
+        .replace('ñ', "n")
+}
+
+pub fn country_lon_lat(name: &str) -> Option<(f32, f32)> {
+    match normalize_geo_name(name).as_str() {
+        "mexico" | "mx" => Some((-102.5, 23.6)),
+        "estados unidos" | "usa" | "us" | "ee.uu." | "eeuu" | "united states" => Some((-98.5, 39.8)),
+        "canada" | "ca" => Some((-106.3, 56.1)),
+        "guatemala" => Some((-90.2, 15.7)),
+        "costa rica" => Some((-83.7, 9.7)),
+        "panama" => Some((-80.7, 8.5)),
+        "cuba" => Some((-77.7, 21.5)),
+        "republica dominicana" | "dominican republic" => Some((-70.1, 18.7)),
+        "colombia" | "co" => Some((-74.3, 4.5)),
+        "venezuela" | "ve" => Some((-66.6, 6.4)),
+        "ecuador" | "ec" => Some((-78.1, -1.8)),
+        "peru" | "pe" => Some((-75.0, -9.1)),
+        "bolivia" | "bo" => Some((-63.5, -16.2)),
+        "brasil" | "brazil" | "br" => Some((-51.9, -14.2)),
+        "paraguay" | "py" => Some((-58.4, -23.4)),
+        "uruguay" | "uy" => Some((-55.7, -32.5)),
+        "chile" | "cl" => Some((-71.5, -35.6)),
+        "argentina" | "ar" => Some((-63.6, -38.4)),
+        "espana" | "spain" | "es" => Some((-3.7, 40.4)),
+        "portugal" | "pt" => Some((-8.2, 39.4)),
+        "francia" | "france" | "fr" => Some((2.2, 46.2)),
+        "reino unido" | "uk" | "gb" | "united kingdom" | "inglaterra" => Some((-3.4, 55.3)),
+        "alemania" | "germany" | "de" => Some((10.4, 51.1)),
+        "italia" | "italy" | "it" => Some((12.5, 41.8)),
+        "suiza" | "switzerland" | "ch" => Some((8.2, 46.8)),
+        "paises bajos" | "holanda" | "netherlands" | "nl" => Some((5.2, 52.1)),
+        "suecia" | "sweden" | "se" => Some((18.6, 60.1)),
+        "polonia" | "poland" | "pl" => Some((19.1, 51.9)),
+        "rusia" | "russia" | "ru" => Some((95.0, 61.5)),
+        "turquia" | "turkey" | "tr" => Some((35.2, 38.9)),
+        "marruecos" | "morocco" => Some((-7.0, 31.7)),
+        "egipto" | "egypt" => Some((30.8, 26.8)),
+        "nigeria" => Some((8.6, 9.0)),
+        "kenia" | "kenya" => Some((37.9, -0.02)),
+        "sudafrica" | "south africa" | "za" => Some((22.9, -30.5)),
+        "arabia saudita" | "saudi arabia" => Some((45.0, 23.8)),
+        "emiratos arabes" | "uae" => Some((53.8, 23.4)),
+        "india" | "in" => Some((78.9, 20.5)),
+        "china" | "cn" => Some((104.1, 35.8)),
+        "japon" | "japan" | "jp" => Some((138.2, 36.2)),
+        "corea del sur" | "south korea" | "kr" => Some((127.7, 35.9)),
+        "indonesia" | "id" => Some((113.9, -0.7)),
+        "australia" | "au" => Some((133.7, -25.2)),
+        "nueva zelanda" | "new zealand" | "nz" => Some((174.8, -40.9)),
+        _ => None,
+    }
+}
+
 fn draw_map(
     painter: &egui::Painter,
     body: egui::Rect,
@@ -1079,36 +1393,73 @@ fn draw_map(
     filters: &ActiveFilters,
     accent: egui::Color32,
 ) {
-    painter.rect_filled(body, 4.0, egui::Color32::from_rgb(228, 238, 248));
-    let data = compute_series(visual, tables, measures, relationships, filters).unwrap_or_else(|| {
-        vec![
-            ("Norte".into(), 65.0),
-            ("Centro".into(), 90.0),
-            ("Sur".into(), 45.0),
-            ("Este".into(), 72.0),
-        ]
-    });
+    // Ocean background + subtle graticule
+    painter.rect_filled(body, 4.0, egui::Color32::from_rgb(218, 234, 248));
+    let grid_stroke = egui::Stroke::new(0.6_f32, egui::Color32::from_rgb(198, 218, 236));
+    for lat in [-30.0_f32, 0.0, 30.0, 60.0] {
+        let p1 = project_lon_lat(body, -170.0, lat);
+        let p2 = project_lon_lat(body, 180.0, lat);
+        painter.line_segment([p1, p2], grid_stroke);
+    }
+
+    // Simplified continent polygons (lon, lat)
+    const CONTINENTS: &[&[(f32, f32)]] = &[
+        // North & Central America
+        &[(-165.0, 65.0), (-140.0, 70.0), (-95.0, 72.0), (-60.0, 52.0), (-75.0, 35.0), (-82.0, 24.0), (-95.0, 18.0), (-80.0, 8.0), (-92.0, 14.0), (-112.0, 24.0), (-124.0, 42.0), (-142.0, 60.0)],
+        // South America
+        &[(-78.0, 10.0), (-62.0, 10.0), (-35.0, -6.0), (-40.0, -22.0), (-55.0, -35.0), (-68.0, -54.0), (-74.0, -45.0), (-71.0, -18.0), (-81.0, -4.0)],
+        // Europe
+        &[(-9.0, 37.0), (-9.0, 43.0), (2.0, 51.0), (10.0, 58.0), (28.0, 70.0), (50.0, 68.0), (45.0, 45.0), (28.0, 41.0), (15.0, 38.0), (0.0, 38.0)],
+        // Africa
+        &[(-17.0, 15.0), (-6.0, 36.0), (12.0, 36.0), (33.0, 31.0), (50.0, 12.0), (40.0, -10.0), (32.0, -28.0), (18.0, -34.0), (12.0, -15.0), (8.0, 4.0), (-12.0, 6.0)],
+        // Asia
+        &[(35.0, 38.0), (50.0, 68.0), (130.0, 72.0), (170.0, 65.0), (140.0, 45.0), (122.0, 30.0), (105.0, 10.0), (80.0, 8.0), (65.0, 24.0), (55.0, 14.0), (36.0, 28.0)],
+        // Australia
+        &[(114.0, -22.0), (132.0, -12.0), (153.0, -26.0), (148.0, -38.0), (128.0, -32.0), (115.0, -34.0)],
+    ];
+
+    let land_fill = egui::Color32::from_rgb(236, 241, 231);
+    let land_stroke = egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(176, 190, 174));
+    for poly in CONTINENTS {
+        let pts: Vec<egui::Pos2> = poly
+            .iter()
+            .map(|&(lon, lat)| project_lon_lat(body, lon, lat))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(pts, land_fill, land_stroke));
+    }
+
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna una columna de países en Eje X");
+        return;
+    };
+
     let max_v = data.iter().map(|(_, v)| *v).fold(1.0_f64, f64::max).max(1.0);
-    for (i, (lbl, val)) in data.iter().take(8).enumerate() {
-        let fx = 0.18 + ((i * 37) % 65) as f32 / 100.0;
-        let fy = 0.22 + ((i * 53) % 55) as f32 / 100.0;
-        let center = egui::pos2(
-            body.min.x + body.width() * fx,
-            body.min.y + body.height() * fy,
-        );
-        let r = (8.0 + ((val / max_v) as f32) * 18.0) * scale.clamp(0.7, 1.2);
+    let mut fallback_idx = 0usize;
+    for (lbl, val) in data.iter().take(16) {
+        let center = if let Some((lon, lat)) = country_lon_lat(lbl) {
+            project_lon_lat(body, lon, lat)
+        } else {
+            let fx = 0.14 + ((fallback_idx * 23) % 72) as f32 / 100.0;
+            let fy = 0.80 - ((fallback_idx / 4) as f32 * 0.14);
+            fallback_idx += 1;
+            egui::pos2(
+                body.min.x + body.width() * fx,
+                body.min.y + body.height() * fy.clamp(0.15, 0.88),
+            )
+        };
+        let r = (6.0 + ((val / max_v) as f32) * 14.0) * scale.clamp(0.7, 1.2);
         painter.circle_filled(
             center,
             r,
-            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+            egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
         );
         painter.circle_stroke(center, r, egui::Stroke::new(1.5_f32, accent));
         painter.text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            truncate(lbl, 10),
+            center + egui::vec2(0.0, -r - 2.0),
+            egui::Align2::CENTER_BOTTOM,
+            format!("{} ({})", truncate(lbl, 12), format_float(*val)),
             egui::FontId::proportional((9.5 * scale).clamp(8.0, 11.5)),
-            egui::Color32::from_rgb(25, 30, 40),
+            egui::Color32::from_rgb(20, 28, 38),
         );
     }
 }
@@ -1120,5 +1471,55 @@ fn truncate(s: &str, max_chars: usize) -> String {
         format!("{collected}…")
     } else {
         collected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_country_coordinates() {
+        assert!(country_lon_lat("España").is_some());
+        assert!(country_lon_lat("México").is_some());
+        assert!(country_lon_lat("Colombia").is_some());
+        assert!(country_lon_lat("Argentina").is_some());
+        assert!(country_lon_lat("ProductoX").is_none());
+    }
+
+    #[test]
+    fn computes_grouped_legend_series() {
+        use crate::data::table::Column;
+        use crate::data::value::DataType;
+        let t = Table::new(
+            "Ventas",
+            vec![
+                Column::new("Region", DataType::Text, vec![Value::text("Norte"), Value::text("Norte"), Value::text("Sur")]),
+                Column::new("Cat", DataType::Text, vec![Value::text("A"), Value::text("B"), Value::text("A")]),
+                Column::new("Total", DataType::Integer, vec![Value::Int(10), Value::Int(20), Value::Int(30)]),
+            ],
+        );
+        let v = VisualContainer {
+            id: "v1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 250.0,
+            visual_type: "barChart".into(),
+            title: None,
+            fields: vec![],
+            bindings: crate::pbix::VisualBindings {
+                x_axis: Some("Ventas.Region".into()),
+                y_axis: vec![("Ventas.Total".into(), AggFunc::Sum)],
+                legend: Some("Ventas.Cat".into()),
+                ..Default::default()
+            },
+            format: Default::default(),
+        };
+        let (keys, rows) = compute_legend_series(&v, &[t], &[], &[], &HashMap::new()).unwrap();
+        assert_eq!(keys, vec!["A", "B"]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("Norte".to_string(), vec![10.0, 20.0]));
+        assert_eq!(rows[1], ("Sur".to_string(), vec![30.0, 0.0]));
     }
 }

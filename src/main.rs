@@ -343,12 +343,30 @@ impl PowerDataApp {
     }
 
     fn load_pbix_path(&mut self, path: &std::path::Path) {
+        // If this .pbix was saved by PowerData, restore the full multi-table project!
+        if let Some(project_json) = pbix::read_embedded_project(path) {
+            if self.deserialize_project_json(&project_json).is_ok() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    self.doc.file_name = name.to_string();
+                }
+                self.status_error = None;
+                self.show_start_screen = false;
+                self.settings
+                    .push_recent(path.to_path_buf(), RecentKind::Pbix);
+                return;
+            }
+        }
         match PbixDocument::from_file(path) {
             Ok(doc) => {
                 self.doc = doc;
+                self.queries.clear();
+                self.loaded_tables.clear();
+                self.dax_tables.clear();
+                self.measures.clear();
                 self.active_page = 0;
                 self.selected_visual = None;
                 self.status_error = None;
+                self.active_filters.clear();
                 self.model_state.positions.clear();
                 self.model_state.relationships.clear();
                 self.show_start_screen = false;
@@ -371,12 +389,11 @@ impl PowerDataApp {
     }
 
     fn open_csv_path(&mut self, path: std::path::PathBuf) {
-        match ImportDialog::open_csv(path.clone()) {
+        match ImportDialog::open_csv(path) {
             Ok(dlg) => {
                 self.import_dialog = Some(dlg);
                 self.status_error = None;
                 self.show_start_screen = false;
-                self.settings.push_recent(path, RecentKind::Csv);
             }
             Err(err) => self.status_error = Some(err),
         }
@@ -392,12 +409,11 @@ impl PowerDataApp {
     }
 
     fn open_excel_path(&mut self, path: std::path::PathBuf) {
-        match ImportDialog::open_excel(path.clone()) {
+        match ImportDialog::open_excel(path) {
             Ok(dlg) => {
                 self.import_dialog = Some(dlg);
                 self.status_error = None;
                 self.show_start_screen = false;
-                self.settings.push_recent(path, RecentKind::Excel);
             }
             Err(err) => self.status_error = Some(err),
         }
@@ -416,11 +432,10 @@ impl PowerDataApp {
         match load_json(&path) {
             Ok(base) => {
                 let steps = initial_steps(&base, false);
-                let q = Query::new(base.name.clone(), SourceSpec::Json { path: path.clone() }, base, steps);
+                let q = Query::new(base.name.clone(), SourceSpec::Json { path }, base, steps);
                 self.add_queries(vec![q], true);
                 self.status_error = None;
                 self.show_start_screen = false;
-                self.settings.push_recent(path, RecentKind::Json);
             }
             Err(err) => self.status_error = Some(err),
         }
@@ -436,32 +451,64 @@ impl PowerDataApp {
     }
 
     fn save_project_dialog(&mut self) {
-        let default_name = if self.doc.file_name.ends_with(".pdata") {
-            self.doc.file_name.clone()
+        let prefer_pbix = self.doc.file_name.to_lowercase().ends_with(".pbix")
+            && self.doc.file_name != "NuevoProyecto.pbix";
+        self.save_project_dialog_with_ext(prefer_pbix);
+    }
+
+    fn save_project_dialog_with_ext(&mut self, default_pbix: bool) {
+        let stem = self
+            .doc
+            .file_name
+            .strip_suffix(".pdata")
+            .or_else(|| self.doc.file_name.strip_suffix(".pbix"))
+            .or_else(|| self.doc.file_name.strip_suffix(".pbit"))
+            .unwrap_or(&self.doc.file_name);
+        let ext = if default_pbix { "pbix" } else { "pdata" };
+        let default_name = format!("{stem}.{ext}");
+
+        let mut dlg = rfd::FileDialog::new().set_file_name(&default_name);
+        if default_pbix {
+            dlg = dlg
+                .add_filter("Archivo Power BI (.pbix)", &["pbix"])
+                .add_filter("Proyecto PowerData (.pdata)", &["pdata"]);
         } else {
-            let stem = self
-                .doc
-                .file_name
-                .strip_suffix(".pbix")
-                .or_else(|| self.doc.file_name.strip_suffix(".pbit"))
-                .unwrap_or(&self.doc.file_name);
-            format!("{stem}.pdata")
-        };
-        if let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&default_name)
-            .add_filter("Proyecto PowerData", &["pdata"])
-            .save_file()
-        {
-            match self.serialize_project_json().and_then(|json| {
-                std::fs::write(&path, json)
-                    .map_err(|e| format!("No se pudo guardar el proyecto: {e}"))
-            }) {
+            dlg = dlg
+                .add_filter("Proyecto PowerData (.pdata)", &["pdata"])
+                .add_filter("Archivo Power BI (.pbix)", &["pbix"]);
+        }
+
+        if let Some(mut path) = dlg.save_file() {
+            if path.extension().is_none() {
+                path.set_extension(ext);
+            }
+            let is_pbix = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pbix"));
+
+            let res = self.serialize_project_json().and_then(|json| {
+                if is_pbix {
+                    let field_tables = self.all_field_tables();
+                    pbix::save_pbix_archive(&path, &self.doc.pages, &field_tables, &json)
+                } else {
+                    std::fs::write(&path, json)
+                        .map_err(|e| format!("No se pudo guardar el proyecto: {e}"))
+                }
+            });
+
+            match res {
                 Ok(()) => {
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         self.doc.file_name = name.to_string();
                     }
                     self.status_error = None;
-                    self.settings.push_recent(path, RecentKind::Project);
+                    let kind = if is_pbix {
+                        RecentKind::Pbix
+                    } else {
+                        RecentKind::Project
+                    };
+                    self.settings.push_recent(path, kind);
                 }
                 Err(err) => self.status_error = Some(err),
             }
@@ -470,10 +517,18 @@ impl PowerDataApp {
 
     fn open_project_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Proyecto PowerData", &["pdata"])
+            .add_filter("Proyecto PowerData / Power BI", &["pdata", "pbix"])
             .pick_file()
         {
-            self.load_project_path(&path);
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pbix"))
+            {
+                self.load_pbix_path(&path);
+            } else {
+                self.load_project_path(&path);
+            }
         }
     }
 
@@ -856,7 +911,10 @@ impl PowerDataApp {
     fn add_queries(&mut self, incoming: Vec<Query>, open_editor: bool) {
         let mut first_idx = self.queries.len();
         for mut q in incoming {
-            let name = unique_name(&q.name, |n| self.queries.iter().any(|x| x.name == n));
+            let name = unique_name(&q.name, |n| {
+                self.queries.iter().any(|x| x.name == n)
+                    || self.dax_tables.iter().any(|x| x.name == n)
+            });
             q.name = name;
             self.queries.push(q);
         }
@@ -965,13 +1023,16 @@ impl eframe::App for PowerDataApp {
                         }
                     });
 
-                    if ui
-                        .button("💾 Guardar")
-                        .on_hover_text("Guardar proyecto (.pdata)")
-                        .clicked()
-                    {
-                        self.save_project_dialog();
-                    }
+                    ui.menu_button("💾 Guardar", |ui| {
+                        if ui.button("💼 Guardar como Proyecto (.pdata)...").clicked() {
+                            ui.close_menu();
+                            self.save_project_dialog_with_ext(false);
+                        }
+                        if ui.button("📊 Guardar como Power BI (.pbix)...").clicked() {
+                            ui.close_menu();
+                            self.save_project_dialog_with_ext(true);
+                        }
+                    });
 
                     ui.menu_button("📥 Obtener datos", |ui| {
                         if ui.button("📄 Texto o CSV...").clicked() {
@@ -1064,7 +1125,7 @@ impl eframe::App for PowerDataApp {
 
                     if let Some(err) = &self.status_error {
                         ui.separator();
-                        ui.colored_label(egui::Color32::LIGHT_RED, err);
+                        ui.colored_label(err_color(ui), err);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1972,7 +2033,7 @@ impl PowerDataApp {
                 });
 
                 if let Some(err) = &modal.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    ui.colored_label(err_color(ui), err);
                 }
 
                 ui.separator();
@@ -2295,6 +2356,21 @@ impl PowerDataApp {
     fn render_visual_inspector(&mut self, ui: &mut egui::Ui, field_tables: &[DataTable]) {
         let mut delete_id: Option<String> = None;
         let has_selection = self.selected_visual.is_some();
+        let numeric_cols: std::collections::HashSet<String> = self
+            .loaded_tables
+            .iter()
+            .flat_map(|t| {
+                t.columns
+                    .iter()
+                    .filter(|c| c.dtype.is_numeric())
+                    .map(move |c| format!("{}.{}", t.name, c.name))
+            })
+            .collect();
+        let measure_refs: std::collections::HashSet<String> = self
+            .measures
+            .iter()
+            .map(|m| format!("{}.{}", m.table, m.name))
+            .collect();
 
         egui::ScrollArea::vertical()
             .id_salt("viz_inspector_scroll")
@@ -2400,7 +2476,14 @@ impl PowerDataApp {
                                 if !field_tables.is_empty() {
                                     ui.menu_button("➕ Agregar", |ui| {
                                         field_picker_menu(ui, field_tables, |qref| {
-                                            v.bindings.y_axis.push((qref, AggFunc::Sum));
+                                            let default_agg = if numeric_cols.contains(&qref)
+                                                || measure_refs.contains(&qref)
+                                            {
+                                                AggFunc::Sum
+                                            } else {
+                                                AggFunc::Count
+                                            };
+                                            v.bindings.y_axis.push((qref, default_agg));
                                         });
                                     });
                                 }
@@ -2842,7 +2925,7 @@ impl PowerDataApp {
                         .desired_width(f32::INFINITY),
                 );
                 if let Some(err) = &modal.error {
-                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                    ui.colored_label(err_color(ui), err);
                 }
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("Funciones DAX:").small().strong());
@@ -3031,6 +3114,14 @@ fn role_multi_picker(
             }
         }
     });
+}
+
+fn err_color(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::LIGHT_RED
+    } else {
+        egui::Color32::from_rgb(185, 28, 28)
+    }
 }
 
 fn agg_to_str(a: AggFunc) -> &'static str {

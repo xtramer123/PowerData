@@ -161,7 +161,7 @@ fn show_csv(ctx: &egui::Context, d: &mut CsvDialog) -> Option<Option<ImportResul
                         render_table_grid(ui, table, None, false);
                     }
                     Err(e) => {
-                        ui.colored_label(egui::Color32::LIGHT_RED, e);
+                        ui.colored_label(if ui.visuals().dark_mode { egui::Color32::LIGHT_RED } else { egui::Color32::from_rgb(185, 28, 28) }, e);
                     }
                 }
             });
@@ -261,7 +261,7 @@ fn show_excel(ctx: &egui::Context, d: &mut ExcelDialog) -> Option<Option<ImportR
                             render_table_grid(&mut cols[1], table, None, false);
                         }
                         Err(e) => {
-                            cols[1].colored_label(egui::Color32::LIGHT_RED, e);
+                            cols[1].colored_label(if cols[1].visuals().dark_mode { egui::Color32::LIGHT_RED } else { egui::Color32::from_rgb(185, 28, 28) }, e);
                         }
                     }
                 });

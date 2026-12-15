@@ -175,7 +175,7 @@ fn render_cell(ui: &mut egui::Ui, val: &Value) {
             );
         }
         Value::Error(msg) => {
-            ui.colored_label(egui::Color32::LIGHT_RED, "Error")
+            ui.colored_label(if ui.visuals().dark_mode { egui::Color32::LIGHT_RED } else { egui::Color32::from_rgb(185, 28, 28) }, "Error")
                 .on_hover_text(msg.as_ref());
         }
         Value::Int(_) | Value::Float(_) => {

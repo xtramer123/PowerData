@@ -64,7 +64,6 @@ impl DataType {
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_numeric(self) -> bool {
         matches!(self, DataType::Integer | DataType::Decimal)
     }

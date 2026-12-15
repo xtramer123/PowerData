@@ -273,7 +273,7 @@ impl QueryEditor {
                         egui::RichText::new("fx")
                             .monospace()
                             .strong()
-                            .color(egui::Color32::from_rgb(242, 200, 17)),
+                            .color(if ui.visuals().dark_mode { egui::Color32::from_rgb(242, 200, 17) } else { egui::Color32::from_rgb(146, 98, 0) }),
                     );
                     ui.separator();
                     let formula = self
@@ -383,7 +383,7 @@ impl QueryEditor {
                         }
                         Err(e) => {
                             ui.colored_label(
-                                egui::Color32::LIGHT_RED,
+                                if ui.visuals().dark_mode { egui::Color32::LIGHT_RED } else { egui::Color32::from_rgb(185, 28, 28) },
                                 format!("Error en paso {}: {}", e.step, e.message),
                             );
                         }
@@ -401,7 +401,7 @@ impl QueryEditor {
                 }
                 Err(e) => {
                     ui.colored_label(
-                        egui::Color32::LIGHT_RED,
+                        if ui.visuals().dark_mode { egui::Color32::LIGHT_RED } else { egui::Color32::from_rgb(185, 28, 28) },
                         format!("Error al evaluar el paso {}: {}", e.step, e.message),
                     );
                     ui.weak("Puedes eliminar el paso con error en el panel derecho (PASOS APLICADOS).");
