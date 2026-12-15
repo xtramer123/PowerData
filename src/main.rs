@@ -13,7 +13,7 @@ use pbix::{
     AggFunc, DataTable, PbixDocument, ReportPage, VisualBindings, VisualContainer, VisualFormat,
 };
 use ui::import_dialog::ImportDialog;
-use ui::model_view::{render_model_diagram, ModelDiagramState};
+use ui::model_view::{render_model_diagram, ModelAction, ModelDiagramState};
 use ui::query_editor::QueryEditor;
 use ui::table_grid::render_table_grid;
 use ui::visual_renderer::{draw_visual, ActiveFilters, VISUAL_CATALOG};
@@ -30,6 +30,155 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(|_cc| Ok(Box::new(PowerDataApp::new()))),
     )
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ThemeMode {
+    Dark,
+    Light,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum RecentKind {
+    Pbix,
+    Csv,
+    Excel,
+}
+
+impl RecentKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            RecentKind::Pbix => "pbix",
+            RecentKind::Csv => "csv",
+            RecentKind::Excel => "excel",
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        match s {
+            "csv" => RecentKind::Csv,
+            "excel" => RecentKind::Excel,
+            _ => RecentKind::Pbix,
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            RecentKind::Pbix => "📊",
+            RecentKind::Csv => "📄",
+            RecentKind::Excel => "📗",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RecentItem {
+    path: std::path::PathBuf,
+    kind: RecentKind,
+}
+
+struct AppSettings {
+    theme: ThemeMode,
+    show_start_on_launch: bool,
+    recent_files: Vec<RecentItem>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::Dark,
+            show_start_on_launch: true,
+            recent_files: Vec::new(),
+        }
+    }
+}
+
+fn config_file_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(base.join("PowerData").join("settings.json"))
+}
+
+impl AppSettings {
+    fn load() -> Self {
+        let Some(path) = config_file_path() else {
+            return Self::default();
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return Self::default();
+        };
+        let theme = if val.get("theme").and_then(|v| v.as_str()) == Some("light") {
+            ThemeMode::Light
+        } else {
+            ThemeMode::Dark
+        };
+        let show_start_on_launch = val
+            .get("show_start_on_launch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let recent_files = val
+            .get("recent_files")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let p = item.get("path")?.as_str()?;
+                        let k = item.get("kind").and_then(|v| v.as_str()).unwrap_or("pbix");
+                        Some(RecentItem {
+                            path: std::path::PathBuf::from(p),
+                            kind: RecentKind::from_str(k),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            theme,
+            show_start_on_launch,
+            recent_files,
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = config_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let recents: Vec<serde_json::Value> = self
+            .recent_files
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "path": r.path.to_string_lossy(),
+                    "kind": r.kind.as_str(),
+                })
+            })
+            .collect();
+        let json = serde_json::json!({
+            "theme": if self.theme == ThemeMode::Light { "light" } else { "dark" },
+            "show_start_on_launch": self.show_start_on_launch,
+            "recent_files": recents,
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&json) {
+            let _ = std::fs::write(path, s);
+        }
+    }
+
+    fn push_recent(&mut self, path: std::path::PathBuf, kind: RecentKind) {
+        self.recent_files.retain(|r| r.path != path);
+        self.recent_files.insert(0, RecentItem { path, kind });
+        self.recent_files.truncate(10);
+        self.save();
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -70,12 +219,30 @@ struct PowerDataApp {
     active_filters: ActiveFilters,
     renaming_page: Option<(usize, String)>,
     dax_modal: Option<DaxModal>,
+    settings: AppSettings,
+    theme_applied: Option<ThemeMode>,
+    show_start_screen: bool,
+    show_settings_modal: bool,
 }
 
 impl PowerDataApp {
     fn new() -> Self {
+        let settings = AppSettings::load();
+        let show_start_screen = settings.show_start_on_launch;
         Self {
-            doc: PbixDocument::sample(),
+            doc: PbixDocument {
+                file_name: "NuevoProyecto.pbix".into(),
+                pages: vec![ReportPage {
+                    name: "ReportSection1".into(),
+                    display_name: "Página 1".into(),
+                    width: 1280.0,
+                    height: 720.0,
+                    visuals: Vec::new(),
+                }],
+                tables: Vec::new(),
+                entries: Vec::new(),
+                warnings: Vec::new(),
+            },
             view_mode: ViewMode::Report,
             active_page: 0,
             selected_visual: None,
@@ -87,11 +254,63 @@ impl PowerDataApp {
             active_data_table: 0,
             import_dialog: None,
             query_editor: None,
-            model_state: ModelDiagramState::with_sample_relationships(),
+            model_state: ModelDiagramState::default(),
             next_visual_seq: 1,
             active_filters: ActiveFilters::new(),
             renaming_page: None,
             dax_modal: None,
+            settings,
+            theme_applied: None,
+            show_start_screen,
+            show_settings_modal: false,
+        }
+    }
+
+    fn new_blank_project(&mut self) {
+        self.doc = PbixDocument {
+            file_name: "NuevoProyecto.pbix".into(),
+            pages: vec![ReportPage {
+                name: "ReportSection1".into(),
+                display_name: "Página 1".into(),
+                width: 1280.0,
+                height: 720.0,
+                visuals: Vec::new(),
+            }],
+            tables: Vec::new(),
+            entries: Vec::new(),
+            warnings: Vec::new(),
+        };
+        self.queries.clear();
+        self.loaded_tables.clear();
+        self.dax_tables.clear();
+        self.measures.clear();
+        self.active_page = 0;
+        self.active_data_table = 0;
+        self.selected_visual = None;
+        self.status_error = None;
+        self.active_filters.clear();
+        self.model_state.positions.clear();
+        self.model_state.relationships.clear();
+        self.view_mode = ViewMode::Report;
+        self.show_start_screen = false;
+    }
+
+    fn load_pbix_path(&mut self, path: &std::path::Path) {
+        match PbixDocument::from_file(path) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.active_page = 0;
+                self.selected_visual = None;
+                self.status_error = None;
+                self.model_state.positions.clear();
+                self.model_state.relationships.clear();
+                self.show_start_screen = false;
+                self.settings
+                    .push_recent(path.to_path_buf(), RecentKind::Pbix);
+            }
+            Err(err) => {
+                self.status_error = Some(err);
+            }
         }
     }
 
@@ -100,19 +319,19 @@ impl PowerDataApp {
             .add_filter("Power BI", &["pbix", "pbit"])
             .pick_file()
         {
-            match PbixDocument::from_file(&path) {
-                Ok(doc) => {
-                    self.doc = doc;
-                    self.active_page = 0;
-                    self.selected_visual = None;
-                    self.status_error = None;
-                    self.model_state.positions.clear();
-                    self.model_state.relationships.clear();
-                }
-                Err(err) => {
-                    self.status_error = Some(err);
-                }
+            self.load_pbix_path(&path);
+        }
+    }
+
+    fn open_csv_path(&mut self, path: std::path::PathBuf) {
+        match ImportDialog::open_csv(path.clone()) {
+            Ok(dlg) => {
+                self.import_dialog = Some(dlg);
+                self.status_error = None;
+                self.show_start_screen = false;
+                self.settings.push_recent(path, RecentKind::Csv);
             }
+            Err(err) => self.status_error = Some(err),
         }
     }
 
@@ -121,13 +340,19 @@ impl PowerDataApp {
             .add_filter("Texto / CSV", &["csv", "tsv", "txt"])
             .pick_file()
         {
-            match ImportDialog::open_csv(path) {
-                Ok(dlg) => {
-                    self.import_dialog = Some(dlg);
-                    self.status_error = None;
-                }
-                Err(err) => self.status_error = Some(err),
+            self.open_csv_path(path);
+        }
+    }
+
+    fn open_excel_path(&mut self, path: std::path::PathBuf) {
+        match ImportDialog::open_excel(path.clone()) {
+            Ok(dlg) => {
+                self.import_dialog = Some(dlg);
+                self.status_error = None;
+                self.show_start_screen = false;
+                self.settings.push_recent(path, RecentKind::Excel);
             }
+            Err(err) => self.status_error = Some(err),
         }
     }
 
@@ -136,13 +361,7 @@ impl PowerDataApp {
             .add_filter("Libro de Excel", &["xlsx", "xls", "xlsm", "xlsb", "ods"])
             .pick_file()
         {
-            match ImportDialog::open_excel(path) {
-                Ok(dlg) => {
-                    self.import_dialog = Some(dlg);
-                    self.status_error = None;
-                }
-                Err(err) => self.status_error = Some(err),
-            }
+            self.open_excel_path(path);
         }
     }
 
@@ -237,6 +456,23 @@ impl PowerDataApp {
 
 impl eframe::App for PowerDataApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_theme(ctx);
+
+        // Start screen (Menú inicial)
+        if self.show_start_screen {
+            self.render_start_screen(ctx);
+            if let Some(dlg) = &mut self.import_dialog {
+                if let Some(result) = dlg.show(ctx) {
+                    self.import_dialog = None;
+                    if let Some(res) = result {
+                        self.add_queries(res.queries, res.open_editor);
+                    }
+                }
+            }
+            self.show_settings_modal(ctx);
+            return;
+        }
+
         // If Power Query Editor is open, it takes over the window (just like Power BI Desktop)
         if let Some(editor) = &mut self.query_editor {
             if let Some(apply) = editor.show(ctx) {
@@ -263,6 +499,14 @@ impl eframe::App for PowerDataApp {
                         egui::RichText::new("PowerData").strong().size(18.0),
                     );
                     ui.separator();
+
+                    if ui
+                        .button("🏠 Inicio")
+                        .on_hover_text("Volver al menú inicial")
+                        .clicked()
+                    {
+                        self.show_start_screen = true;
+                    }
 
                     if ui.button("📂 Abrir .pbix").clicked() {
                         self.open_pbix_dialog();
@@ -326,14 +570,6 @@ impl eframe::App for PowerDataApp {
                         });
                     }
 
-                    if ui.button("✨ Ejemplo").clicked() {
-                        self.doc = PbixDocument::sample();
-                        self.active_page = 0;
-                        self.selected_visual = None;
-                        self.status_error = None;
-                        self.model_state = ModelDiagramState::with_sample_relationships();
-                    }
-
                     ui.separator();
                     ui.label(egui::RichText::new(&self.doc.file_name).strong());
 
@@ -341,6 +577,32 @@ impl eframe::App for PowerDataApp {
                         ui.separator();
                         ui.colored_label(egui::Color32::LIGHT_RED, err);
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        if ui
+                            .button("⚙ Config")
+                            .on_hover_text("Configuración de apariencia e inicio")
+                            .clicked()
+                        {
+                            self.show_settings_modal = true;
+                        }
+                        let theme_lbl = match self.settings.theme {
+                            ThemeMode::Dark => "☀ Claro",
+                            ThemeMode::Light => "🌙 Oscuro",
+                        };
+                        if ui
+                            .button(theme_lbl)
+                            .on_hover_text("Cambiar entre modo claro y oscuro")
+                            .clicked()
+                        {
+                            self.settings.theme = match self.settings.theme {
+                                ThemeMode::Dark => ThemeMode::Light,
+                                ThemeMode::Light => ThemeMode::Dark,
+                            };
+                            self.settings.save();
+                        }
+                    });
                 });
             });
 
@@ -650,6 +912,241 @@ impl eframe::App for PowerDataApp {
 
         // Modal DAX editor (if active)
         self.show_dax_modal(ctx);
+
+        // Modal Settings (if active)
+        self.show_settings_modal(ctx);
+    }
+}
+
+impl PowerDataApp {
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.theme_applied == Some(self.settings.theme) {
+            return;
+        }
+        let mut visuals = match self.settings.theme {
+            ThemeMode::Dark => egui::Visuals::dark(),
+            ThemeMode::Light => egui::Visuals::light(),
+        };
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
+        visuals.window_corner_radius = egui::CornerRadius::same(8);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(212, 165, 14);
+        ctx.set_visuals(visuals);
+
+        let mut style = (*ctx.style()).clone();
+        style.spacing.button_padding = egui::vec2(8.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        ctx.set_style(style);
+
+        self.theme_applied = Some(self.settings.theme);
+    }
+
+    fn render_start_screen(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("start_top")
+            .exact_height(46.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(242, 200, 17),
+                        egui::RichText::new("PowerData").strong().size(20.0),
+                    );
+                    ui.weak("— BI de código abierto para Linux y escritorio");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        if ui.button("⚙ Configuración").clicked() {
+                            self.show_settings_modal = true;
+                        }
+                        let theme_lbl = match self.settings.theme {
+                            ThemeMode::Dark => "☀ Modo claro",
+                            ThemeMode::Light => "🌙 Modo oscuro",
+                        };
+                        if ui.button(theme_lbl).clicked() {
+                            self.settings.theme = match self.settings.theme {
+                                ThemeMode::Dark => ThemeMode::Light,
+                                ThemeMode::Light => ThemeMode::Dark,
+                            };
+                            self.settings.save();
+                        }
+                    });
+                });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(28.0);
+            ui.vertical_centered(|ui| {
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(24))
+                    .corner_radius(10.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(860.0);
+                        ui.columns(2, |cols| {
+                            // Left column: Start actions
+                            cols[0].heading("Comenzar");
+                            cols[0].add_space(10.0);
+
+                            let btn_size = egui::vec2(340.0, 38.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("📄  Nuevo proyecto en blanco"))
+                                .clicked()
+                            {
+                                self.new_blank_project();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("📂  Abrir archivo .pbix / .pbit..."))
+                                .clicked()
+                            {
+                                self.open_pbix_dialog();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("📄  Importar CSV / Texto..."))
+                                .clicked()
+                            {
+                                self.open_csv_dialog();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("📊  Importar libro de Excel..."))
+                                .clicked()
+                            {
+                                self.open_excel_dialog();
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("📝  Especificar datos manualmente..."))
+                                .clicked()
+                            {
+                                self.new_blank_project();
+                                self.import_dialog = Some(ImportDialog::open_manual());
+                            }
+                            cols[0].add_space(12.0);
+                            cols[0].separator();
+                            cols[0].add_space(8.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("➡  Continuar donde lo dejé"))
+                                .clicked()
+                            {
+                                self.show_start_screen = false;
+                            }
+
+                            // Right column: Recent projects
+                            cols[1].horizontal(|ui| {
+                                ui.heading("Proyectos recientes");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if !self.settings.recent_files.is_empty()
+                                        && ui.small_button("Limpiar").clicked()
+                                    {
+                                        self.settings.recent_files.clear();
+                                        self.settings.save();
+                                    }
+                                });
+                            });
+                            cols[1].add_space(10.0);
+
+                            if self.settings.recent_files.is_empty() {
+                                cols[1].weak("Aún no hay archivos recientes.\nAbre un .pbix, CSV o Excel para verlo aquí.");
+                            } else {
+                                let recents = self.settings.recent_files.clone();
+                                let mut open_item: Option<RecentItem> = None;
+                                egui::ScrollArea::vertical()
+                                    .max_height(320.0)
+                                    .show(&mut cols[1], |ui| {
+                                        for item in recents {
+                                            let name = item
+                                                .path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("Archivo");
+                                            let full = item.path.to_string_lossy();
+                                            let resp = ui
+                                                .add_sized(
+                                                    egui::vec2(ui.available_width(), 38.0),
+                                                    egui::Button::new(format!("{}  {}", item.kind.icon(), name)),
+                                                )
+                                                .on_hover_text(full.as_ref());
+                                            if resp.clicked() {
+                                                open_item = Some(item);
+                                            }
+                                        }
+                                    });
+                                if let Some(item) = open_item {
+                                    match item.kind {
+                                        RecentKind::Pbix => self.load_pbix_path(&item.path),
+                                        RecentKind::Csv => self.open_csv_path(item.path),
+                                        RecentKind::Excel => self.open_excel_path(item.path),
+                                    }
+                                }
+                            }
+                        });
+                    });
+            });
+        });
+    }
+
+    fn show_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings_modal {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("⚙ Configuración de PowerData")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Apariencia").strong());
+                ui.add_space(4.0);
+                let prev_theme = self.settings.theme;
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.settings.theme, ThemeMode::Dark, "🌙 Modo oscuro");
+                    ui.radio_value(&mut self.settings.theme, ThemeMode::Light, "☀ Modo claro");
+                });
+                if self.settings.theme != prev_theme {
+                    self.settings.save();
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Inicio").strong());
+                if ui
+                    .checkbox(
+                        &mut self.settings.show_start_on_launch,
+                        "Mostrar menú inicial al abrir la aplicación",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Proyectos recientes guardados: {}",
+                        self.settings.recent_files.len()
+                    ));
+                    if ui
+                        .add_enabled(
+                            !self.settings.recent_files.is_empty(),
+                            egui::Button::new("Limpiar"),
+                        )
+                        .clicked()
+                    {
+                        self.settings.recent_files.clear();
+                        self.settings.save();
+                    }
+                });
+            });
+        if !open {
+            self.show_settings_modal = false;
+        }
     }
 }
 
@@ -1062,7 +1559,7 @@ impl PowerDataApp {
     }
 
     fn render_model_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        render_model_diagram(
+        if let Some(action) = render_model_diagram(
             ui,
             ctx,
             &mut self.model_state,
@@ -1070,7 +1567,91 @@ impl PowerDataApp {
             &self.doc.tables,
             &self.doc.entries,
             &self.doc.warnings,
-        );
+        ) {
+            match action {
+                ModelAction::NewMeasure(tname) => {
+                    let first_col = self
+                        .first_col_of(&tname);
+                    self.dax_modal = Some(DaxModal {
+                        kind: DaxKind::Measure,
+                        target_table: tname.clone(),
+                        formula: format!("Total {first_col} = SUM({tname}[{first_col}])"),
+                        error: None,
+                    });
+                }
+                ModelAction::NewColumn(tname) => {
+                    let first_col = self.first_col_of(&tname);
+                    self.dax_modal = Some(DaxModal {
+                        kind: DaxKind::Column,
+                        target_table: tname.clone(),
+                        formula: format!(
+                            "NuevaColumna = IF({tname}[{first_col}] <> BLANK(), \"OK\", \"Vacío\")"
+                        ),
+                        error: None,
+                    });
+                }
+                ModelAction::NewTable(tname) => {
+                    let first_col = self.first_col_of(&tname);
+                    self.dax_modal = Some(DaxModal {
+                        kind: DaxKind::Table,
+                        target_table: tname.clone(),
+                        formula: format!(
+                            "Resumen_{tname} = SUMMARIZE({tname}, {tname}[{first_col}], \"Conteo\", COUNTROWS({tname}))"
+                        ),
+                        error: None,
+                    });
+                }
+                ModelAction::ViewData(tname) => {
+                    if let Some(ti) = self.loaded_tables.iter().position(|t| t.name == tname) {
+                        self.active_data_table = ti;
+                        self.view_mode = ViewMode::Data;
+                    }
+                }
+                ModelAction::EditQuery(tname) => {
+                    if let Some(qi) = self.queries.iter().position(|q| q.name == tname) {
+                        self.query_editor = Some(QueryEditor::new(self.queries.clone(), qi));
+                    } else {
+                        self.status_error = Some(format!(
+                            "'{tname}' es una tabla calculada DAX (no una consulta Power Query)."
+                        ));
+                    }
+                }
+                ModelAction::RefreshQuery(tname) => {
+                    if let Some(qi) = self.queries.iter().position(|q| q.name == tname) {
+                        if let Some(q) = self.queries.get_mut(qi) {
+                            let _ = q.refresh();
+                        }
+                        self.apply_queries();
+                    }
+                }
+                ModelAction::ExportCsv(tname) => {
+                    if let Some(ti) = self.loaded_tables.iter().position(|t| t.name == tname) {
+                        self.export_table_csv_dialog(ti);
+                    }
+                }
+                ModelAction::DeleteTable(tname) => {
+                    self.queries.retain(|q| q.name != tname);
+                    self.dax_tables.retain(|t| t.name != tname);
+                    self.measures.retain(|m| m.table != tname);
+                    self.apply_queries();
+                }
+            }
+        }
+    }
+
+    fn first_col_of(&self, table_name: &str) -> String {
+        self.loaded_tables
+            .iter()
+            .find(|t| t.name == table_name)
+            .and_then(|t| t.columns.first().map(|c| c.name.clone()))
+            .or_else(|| {
+                self.doc
+                    .tables
+                    .iter()
+                    .find(|t| t.name == table_name)
+                    .and_then(|t| t.columns.first().cloned())
+            })
+            .unwrap_or_else(|| "Columna".into())
     }
 
     fn show_dax_modal(&mut self, ctx: &egui::Context) {
@@ -1088,7 +1669,8 @@ impl PowerDataApp {
             .collapsible(false)
             .resizable(true)
             .default_size([560.0, 320.0])
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
             .show(ctx, |ui| {
                 ui.label("Fórmula DAX (Nombre = Expresión):");
                 ui.add(

@@ -106,7 +106,8 @@ fn show_csv(ctx: &egui::Context, d: &mut CsvDialog) -> Option<Option<ImportResul
         .collapsible(false)
         .resizable(true)
         .default_size([780.0, 500.0])
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .show(ctx, |ui| {
             let mut changed = false;
             ui.horizontal(|ui| {
@@ -224,7 +225,8 @@ fn show_excel(ctx: &egui::Context, d: &mut ExcelDialog) -> Option<Option<ImportR
         .collapsible(false)
         .resizable(true)
         .default_size([820.0, 520.0])
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .show(ctx, |ui| {
             let body_h = (ui.available_height() - 46.0).max(200.0);
             ui.allocate_ui(egui::vec2(ui.available_width(), body_h), |ui| {
@@ -328,7 +330,8 @@ fn show_manual(ctx: &egui::Context, d: &mut ManualDialog) -> Option<Option<Impor
         .collapsible(false)
         .resizable(true)
         .default_size([640.0, 420.0])
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.screen_rect().center())
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Nombre de la tabla:");

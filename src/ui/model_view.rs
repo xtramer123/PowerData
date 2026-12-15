@@ -47,6 +47,7 @@ impl Cardinality {
     }
 }
 
+#[derive(Default)]
 pub struct ModelDiagramState {
     pub positions: HashMap<String, egui::Pos2>,
     pub relationships: Vec<Relationship>,
@@ -63,6 +64,7 @@ pub struct NewRelModal {
 }
 
 impl ModelDiagramState {
+    #[allow(dead_code)]
     pub fn with_sample_relationships() -> Self {
         Self {
             positions: HashMap::new(),
@@ -95,6 +97,17 @@ impl ModelDiagramState {
     }
 }
 
+pub enum ModelAction {
+    NewMeasure(String),
+    NewColumn(String),
+    NewTable(String),
+    ViewData(String),
+    EditQuery(String),
+    RefreshQuery(String),
+    ExportCsv(String),
+    DeleteTable(String),
+}
+
 struct DiagramTable<'a> {
     name: &'a str,
     columns: Vec<(String, &'static str)>,
@@ -109,7 +122,7 @@ pub fn render_model_diagram(
     pbix_tables: &[DataTable],
     pbix_entries: &[String],
     warnings: &[String],
-) {
+) -> Option<ModelAction> {
     // Combine loaded tables and PBIX schema tables (loaded takes precedence)
     let mut tables: Vec<DiagramTable<'_>> = Vec::new();
     for t in loaded_tables {
@@ -188,7 +201,7 @@ pub fn render_model_diagram(
         ui.centered_and_justified(|ui| {
             ui.label("No hay tablas en el modelo. Usa 'Obtener datos' para importar un CSV o Excel.");
         });
-        return;
+        return None;
     }
 
     // Allocate canvas area
@@ -291,14 +304,20 @@ pub fn render_model_diagram(
     }
 
     // Draw draggable table cards
+    let mut action: Option<ModelAction> = None;
+    let mut open_rel_from: Option<String> = None;
     for t in &tables {
         let rect = card_rects[t.name];
         let header_rect =
             egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 30.0));
 
+        // Body click interaction for right-click context menu anywhere on the card
+        let card_id = canvas_resp.id.with(("table_card_ctx", t.name));
+        let card_resp = ui.interact(rect, card_id, egui::Sense::click());
+
         // Drag interaction on header
         let drag_id = canvas_resp.id.with(("table_card", t.name));
-        let drag_resp = ui.interact(header_rect, drag_id, egui::Sense::drag());
+        let drag_resp = ui.interact(header_rect, drag_id, egui::Sense::click_and_drag());
         if drag_resp.dragged() {
             if let Some(pos) = state.positions.get_mut(t.name) {
                 *pos += drag_resp.drag_delta();
@@ -306,6 +325,52 @@ pub fn render_model_diagram(
                 pos.y = pos.y.clamp(avail.min.y, (avail.max.y - 60.0).max(avail.min.y));
             }
         }
+
+        let mut show_menu = |ui: &mut egui::Ui| {
+            if ui.button("📐 Nueva medida (DAX)...").clicked() {
+                action = Some(ModelAction::NewMeasure(t.name.to_string()));
+                ui.close_menu();
+            }
+            if ui.button("➕ Nueva columna (DAX)...").clicked() {
+                action = Some(ModelAction::NewColumn(t.name.to_string()));
+                ui.close_menu();
+            }
+            if ui.button("📊 Nueva tabla (DAX)...").clicked() {
+                action = Some(ModelAction::NewTable(t.name.to_string()));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("🔗 Nueva relación...").clicked() {
+                open_rel_from = Some(t.name.to_string());
+                ui.close_menu();
+            }
+            if t.row_count.is_some() {
+                if ui.button("📋 Ver datos").clicked() {
+                    action = Some(ModelAction::ViewData(t.name.to_string()));
+                    ui.close_menu();
+                }
+                if ui.button("💾 Exportar a CSV...").clicked() {
+                    action = Some(ModelAction::ExportCsv(t.name.to_string()));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("⚙ Editar consulta (Power Query)").clicked() {
+                    action = Some(ModelAction::EditQuery(t.name.to_string()));
+                    ui.close_menu();
+                }
+                if ui.button("🔄 Actualizar datos").clicked() {
+                    action = Some(ModelAction::RefreshQuery(t.name.to_string()));
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.button("🗑 Eliminar tabla").clicked() {
+                    action = Some(ModelAction::DeleteTable(t.name.to_string()));
+                    ui.close_menu();
+                }
+            }
+        };
+        drag_resp.context_menu(&mut show_menu);
+        card_resp.context_menu(&mut show_menu);
 
         // Card shadow & body
         painter.rect_filled(
@@ -379,6 +444,31 @@ pub fn render_model_diagram(
         }
     }
 
+    if let Some(from_t) = open_rel_from {
+        let c0 = tables
+            .iter()
+            .find(|t| t.name == from_t)
+            .and_then(|t| t.columns.first().map(|c| c.0.clone()))
+            .unwrap_or_default();
+        let to_t = tables
+            .iter()
+            .find(|t| t.name != from_t)
+            .map(|t| t.name.to_string())
+            .unwrap_or_else(|| from_t.clone());
+        let c1 = tables
+            .iter()
+            .find(|t| t.name == to_t)
+            .and_then(|t| t.columns.first().map(|c| c.0.clone()))
+            .unwrap_or_default();
+        state.new_rel_modal = Some(NewRelModal {
+            from_table: from_t,
+            from_col: c0,
+            to_table: to_t,
+            to_col: c1,
+            cardinality: Cardinality::ManyToOne,
+        });
+    }
+
     // Modal to create a new relationship
     if let Some(mut modal) = state.new_rel_modal.take() {
         let mut keep_open = true;
@@ -386,7 +476,8 @@ pub fn render_model_diagram(
 
         egui::Window::new("Crear relación entre tablas")
             .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Tabla origen:");
@@ -483,6 +574,8 @@ pub fn render_model_diagram(
             state.new_rel_modal = Some(modal);
         }
     }
+
+    action
 }
 
 fn connection_points(a: egui::Rect, b: egui::Rect) -> (egui::Pos2, egui::Pos2) {

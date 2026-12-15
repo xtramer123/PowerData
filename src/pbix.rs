@@ -191,6 +191,7 @@ impl PbixDocument {
         })
     }
 
+    #[allow(dead_code)]
     pub fn sample() -> Self {
         Self {
             file_name: "Ventas_Ejemplo.pbix".to_string(),

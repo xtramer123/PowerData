@@ -470,7 +470,8 @@ impl QueryEditor {
             EditorModal::Filter { column, op, value } => {
                 egui::Window::new(format!("Filtrar filas — {column}"))
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         egui::ComboBox::from_label("Condición")
                             .selected_text(op.label())
@@ -508,7 +509,8 @@ impl QueryEditor {
             } => {
                 egui::Window::new(format!("Reemplazar valores — {column}"))
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Valor que buscar:");
@@ -537,7 +539,8 @@ impl QueryEditor {
             EditorModal::Split { column, delimiter } => {
                 egui::Window::new(format!("Dividir columna — {column}"))
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Delimitador:");
@@ -564,7 +567,8 @@ impl QueryEditor {
             EditorModal::Rename { from, to } => {
                 egui::Window::new("Cambiar nombre de columna")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Nuevo nombre:");
@@ -596,7 +600,8 @@ impl QueryEditor {
                 };
                 egui::Window::new(title)
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Número de filas:");
@@ -628,7 +633,8 @@ impl QueryEditor {
                 egui::Window::new("Columna personalizada")
                     .collapsible(false)
                     .default_size([520.0, 320.0])
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Nombre de la nueva columna:");
@@ -681,7 +687,8 @@ impl QueryEditor {
             } => {
                 egui::Window::new("Agrupar por")
                     .collapsible(false)
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
                     .show(ctx, |ui| {
                         egui::ComboBox::from_label("Agrupar por columna")
                             .selected_text(key_col.as_str())

@@ -365,8 +365,11 @@ pub fn parse_dax(src: &str) -> Result<DaxExpr, String> {
 pub fn dax_function_hints() -> &'static [&'static str] {
     &[
         "SUM(Tabla[Col])",
+        "SUMX(Tabla, expr)",
         "AVERAGE(Tabla[Col])",
+        "AVERAGEX(Tabla, expr)",
         "COUNT(Tabla[Col])",
+        "COUNTBLANK(Tabla[Col])",
         "DISTINCTCOUNT(Tabla[Col])",
         "COUNTROWS(Tabla)",
         "MIN(Tabla[Col])",
@@ -374,12 +377,23 @@ pub fn dax_function_hints() -> &'static [&'static str] {
         "CALCULATE(expr, Tabla[Col] = \"val\")",
         "DIVIDE(a, b, 0)",
         "IF(cond, a, b)",
+        "IFERROR(expr, 0)",
+        "COALESCE(a, b)",
         "SWITCH(x, 1, \"A\", \"Otro\")",
         "UPPER(x)",
         "LEFT(x, 3)",
+        "MID(x, 1, 3)",
+        "SUBSTITUTE(x, \"a\", \"b\")",
+        "CONTAINSSTRING(x, \"sub\")",
+        "SQRT(x)",
+        "POWER(x, 2)",
         "YEAR(x)",
         "MONTH(x)",
+        "QUARTER(x)",
+        "DATEDIFF(d1, d2, \"DAY\")",
         "CALENDAR(DATE(2024,1,1), DATE(2024,12,31))",
+        "FILTER(Tabla, cond)",
+        "TOPN(5, Tabla, Tabla[Col])",
         "SUMMARIZE(Tabla, Tabla[Col], \"Total\", SUM(Tabla[Val]))",
     ]
 }
@@ -643,6 +657,77 @@ fn eval_call(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Result<Value
             let t = ctx.find_table(tname)?;
             Ok(Value::Int(ctx.table_rows(t).len() as i64))
         }
+        "COUNTBLANK" => {
+            let col_expr = args.first().ok_or("COUNTBLANK requiere una columna")?;
+            let (t, ci) = resolve_col_expr(col_expr, ctx)?;
+            let rows = ctx.table_rows(t);
+            let count = rows.iter().filter(|&&r| t.columns[ci].values[r].is_blank()).count();
+            Ok(Value::Int(count as i64))
+        }
+        "SUMX" | "AVERAGEX" | "MINX" | "MAXX" => {
+            if args.len() < 2 {
+                return Err(format!("{func} requiere (Tabla, Expresión)"));
+            }
+            let tname = match &args[0] {
+                DaxExpr::Ident(n) | DaxExpr::Bracket(n) => n.as_str(),
+                _ => return Err(format!("{func} espera el nombre de una tabla como 1er argumento")),
+            };
+            let t = ctx.find_table(tname)?;
+            let rows = ctx.table_rows(t);
+            let mut vals: Vec<f64> = Vec::new();
+            for r in rows {
+                let sub_ctx = DaxContext {
+                    tables: ctx.tables,
+                    measures: ctx.measures,
+                    row_ctx: Some((t.name.as_str(), r)),
+                    row_filters: ctx.row_filters,
+                };
+                if let Some(n) = eval_dax(&args[1], &sub_ctx)?.as_f64() {
+                    vals.push(n);
+                }
+            }
+            Ok(match func {
+                "SUMX" => Value::Float(vals.iter().sum()),
+                "AVERAGEX" => {
+                    if vals.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Float(vals.iter().sum::<f64>() / vals.len() as f64)
+                    }
+                }
+                "MINX" => vals.into_iter().reduce(f64::min).map_or(Value::Null, Value::Float),
+                _ => vals.into_iter().reduce(f64::max).map_or(Value::Null, Value::Float),
+            })
+        }
+        "IFERROR" => {
+            if args.len() < 2 {
+                return Err("IFERROR requiere (valor, valor_si_error)".into());
+            }
+            match eval_dax(&args[0], ctx) {
+                Ok(v) if !v.is_error() => Ok(v),
+                _ => eval_dax(&args[1], ctx),
+            }
+        }
+        "COALESCE" => {
+            for a in args {
+                let v = eval_dax(a, ctx)?;
+                if !v.is_blank() {
+                    return Ok(v);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "ISNUMBER" => {
+            let a = args.first().ok_or("ISNUMBER requiere 1 argumento")?;
+            let v = eval_dax(a, ctx)?;
+            Ok(Value::Bool(matches!(v, Value::Int(_) | Value::Float(_))))
+        }
+        "ISTEXT" => {
+            let a = args.first().ok_or("ISTEXT requiere 1 argumento")?;
+            let v = eval_dax(a, ctx)?;
+            Ok(Value::Bool(matches!(v, Value::Text(_))))
+        }
+        "NOW" => Ok(Value::DateTime(Local::now().naive_local())),
         "CALCULATE" => {
             if args.is_empty() {
                 return Err("CALCULATE requiere al menos 1 argumento".into());
@@ -666,8 +751,11 @@ fn eval_call(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Result<Value
             };
             eval_dax(&args[0], &sub_ctx)
         }
-        "UPPER" | "LOWER" | "TRIM" | "LEN" | "LEFT" | "RIGHT" | "CONCATENATE" | "ABS" | "ROUND"
-        | "YEAR" | "MONTH" | "DAY" => eval_scalar_func(func, args, ctx),
+        "UPPER" | "LOWER" | "TRIM" | "LEN" | "LEFT" | "RIGHT" | "MID" | "SUBSTITUTE"
+        | "CONTAINSSTRING" | "CONCATENATE" | "ABS" | "ROUND" | "SQRT" | "POWER" | "MOD" | "INT"
+        | "YEAR" | "MONTH" | "DAY" | "QUARTER" | "WEEKDAY" | "DATEDIFF" => {
+            eval_scalar_func(func, args, ctx)
+        }
         _ => Err(format!("Función DAX desconocida: {func}")),
     }
 }
@@ -699,6 +787,21 @@ fn eval_scalar_func(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Resul
             let b = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or(Value::Null);
             Value::text(format!("{}{}", a.as_text(), b.as_text()))
         }
+        "MID" => {
+            let start = args.get(1).and_then(|e| eval_dax(e, ctx).ok()).and_then(|v| v.as_f64()).unwrap_or(1.0).max(1.0) as usize;
+            let len = args.get(2).and_then(|e| eval_dax(e, ctx).ok()).and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.0) as usize;
+            let s: String = a.as_text().chars().skip(start - 1).take(len).collect();
+            Value::text(s)
+        }
+        "SUBSTITUTE" => {
+            let old = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or(Value::Null).as_text();
+            let new = args.get(2).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or(Value::Null).as_text();
+            Value::text(a.as_text().replace(&old, &new))
+        }
+        "CONTAINSSTRING" => {
+            let sub = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or(Value::Null).as_text().to_lowercase();
+            Value::Bool(a.as_text().to_lowercase().contains(&sub))
+        }
         "ABS" => Value::Float(a.as_f64().ok_or("ABS requiere un número")?.abs()),
         "ROUND" => {
             let x = a.as_f64().ok_or("ROUND requiere un número")?;
@@ -706,7 +809,31 @@ fn eval_scalar_func(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Resul
             let f = 10f64.powi(d);
             Value::Float((x * f).round() / f)
         }
-        "YEAR" | "MONTH" | "DAY" => {
+        "SQRT" => {
+            let x = a.as_f64().ok_or("SQRT requiere un número")?;
+            if x < 0.0 {
+                return Err("SQRT de número negativo".into());
+            }
+            Value::Float(x.sqrt())
+        }
+        "POWER" => {
+            let x = a.as_f64().ok_or("POWER requiere un número")?;
+            let p = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.and_then(|v| v.as_f64()).ok_or("POWER requiere exponente")?;
+            Value::Float(x.powf(p))
+        }
+        "MOD" => {
+            let x = a.as_f64().ok_or("MOD requiere un número")?;
+            let y = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.and_then(|v| v.as_f64()).ok_or("MOD requiere divisor")?;
+            if y == 0.0 {
+                return Err("MOD división por cero".into());
+            }
+            Value::Float(x % y)
+        }
+        "INT" => {
+            let x = a.as_f64().ok_or("INT requiere un número")?;
+            Value::Int(x.floor() as i64)
+        }
+        "YEAR" | "MONTH" | "DAY" | "QUARTER" | "WEEKDAY" => {
             let d = match a.convert(DataType::Date) {
                 Value::Date(d) => d,
                 _ => return Err(format!("{func}: '{}' no es una fecha", a.display())),
@@ -714,8 +841,35 @@ fn eval_scalar_func(func: &str, args: &[DaxExpr], ctx: &DaxContext<'_>) -> Resul
             Value::Int(match func {
                 "YEAR" => d.year() as i64,
                 "MONTH" => d.month() as i64,
+                "QUARTER" => ((d.month() - 1) / 3 + 1) as i64,
+                "WEEKDAY" => (d.weekday().number_from_sunday()) as i64,
                 _ => d.day() as i64,
             })
+        }
+        "DATEDIFF" => {
+            let b = args.get(1).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or(Value::Null);
+            let unit = args.get(2).map(|e| eval_dax(e, ctx)).transpose()?.unwrap_or_else(|| Value::text("DAY")).as_text().to_uppercase();
+            let d1 = match a.convert(DataType::Date) {
+                Value::Date(d) => d,
+                _ => return Err("DATEDIFF: 1er argumento no es una fecha".into()),
+            };
+            let d2 = match b.convert(DataType::Date) {
+                Value::Date(d) => d,
+                _ => return Err("DATEDIFF: 2do argumento no es una fecha".into()),
+            };
+            let days = (d2 - d1).num_days();
+            let diff = match unit.as_str() {
+                "YEAR" => (d2.year() - d1.year()) as i64,
+                "MONTH" => ((d2.year() - d1.year()) * 12 + (d2.month() as i32 - d1.month() as i32)) as i64,
+                "QUARTER" => {
+                    let q1 = d1.year() * 4 + ((d1.month() as i32 - 1) / 3);
+                    let q2 = d2.year() * 4 + ((d2.month() as i32 - 1) / 3);
+                    (q2 - q1) as i64
+                }
+                "WEEK" => days / 7,
+                _ => days,
+            };
+            Value::Int(diff)
         }
         _ => unreachable!(),
     })
@@ -911,6 +1065,62 @@ pub fn eval_calculated_table(
             }
             Ok(Table::new(table_name, cols))
         }
+        "FILTER" => {
+            if args.len() < 2 {
+                return Err("FILTER requiere (Tabla, Condición)".into());
+            }
+            let tname = match &args[0] {
+                DaxExpr::Ident(n) | DaxExpr::Bracket(n) => n.as_str(),
+                _ => return Err("FILTER espera el nombre de una tabla".into()),
+            };
+            let src_t = ctx.find_table(tname)?;
+            let mut keep = Vec::new();
+            for r in 0..src_t.row_count() {
+                let row_ctx = DaxContext {
+                    tables: all_tables,
+                    measures,
+                    row_ctx: Some((src_t.name.as_str(), r)),
+                    row_filters: &[],
+                };
+                if as_bool(&eval_dax(&args[1], &row_ctx)?) {
+                    keep.push(r);
+                }
+            }
+            let mut out = src_t.take_rows(&keep);
+            out.name = table_name;
+            Ok(out)
+        }
+        "TOPN" => {
+            if args.len() < 3 {
+                return Err("TOPN requiere (N, Tabla, ExpresiónOrden)".into());
+            }
+            let n = eval_dax(&args[0], &ctx)?
+                .as_f64()
+                .ok_or("TOPN requiere un número N")?
+                .max(0.0) as usize;
+            let tname = match &args[1] {
+                DaxExpr::Ident(t) | DaxExpr::Bracket(t) => t.as_str(),
+                _ => return Err("TOPN espera el nombre de una tabla".into()),
+            };
+            let src_t = ctx.find_table(tname)?;
+            let mut scored: Vec<(usize, Value)> = (0..src_t.row_count())
+                .map(|r| {
+                    let row_ctx = DaxContext {
+                        tables: all_tables,
+                        measures,
+                        row_ctx: Some((src_t.name.as_str(), r)),
+                        row_filters: &[],
+                    };
+                    let v = eval_dax(&args[2], &row_ctx).unwrap_or(Value::Null);
+                    (r, v)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.1.compare(&a.1));
+            let keep: Vec<usize> = scored.into_iter().take(n).map(|(r, _)| r).collect();
+            let mut out = src_t.take_rows(&keep);
+            out.name = table_name;
+            Ok(out)
+        }
         _ => Err(format!("Función de tabla DAX no soportada: {func}")),
     }
 }
@@ -979,5 +1189,31 @@ mod tests {
         .unwrap();
         assert_eq!(cal.row_count(), 3);
         assert_eq!(cal.column_names(), vec!["Date", "Año", "Mes"]);
+    }
+
+    #[test]
+    fn evaluates_extended_dax_functions() {
+        let tables = sample_tables();
+        let ctx = DaxContext {
+            tables: &tables,
+            measures: &[],
+            row_ctx: None,
+            row_filters: &[],
+        };
+        let sumx = eval_dax(&parse_dax("SUMX(Ventas, Ventas[Total] * 2)").unwrap(), &ctx).unwrap();
+        assert_eq!(sumx, Value::Float(800.0));
+
+        let mid = eval_dax(&parse_dax("MID(\"PowerData\", 6, 4)").unwrap(), &ctx).unwrap();
+        assert_eq!(mid, Value::text("Data"));
+
+        let q = eval_dax(&parse_dax("QUARTER(DATE(2026, 8, 15))").unwrap(), &ctx).unwrap();
+        assert_eq!(q, Value::Int(3));
+
+        let filtered = eval_calculated_table(&tables, &[], "SoloA = FILTER(Ventas, Ventas[Producto] = \"A\")").unwrap();
+        assert_eq!(filtered.row_count(), 2);
+
+        let top1 = eval_calculated_table(&tables, &[], "Top1 = TOPN(1, Ventas, Ventas[Total])").unwrap();
+        assert_eq!(top1.row_count(), 1);
+        assert_eq!(top1.columns[1].values[0], Value::Float(250.0));
     }
 }
