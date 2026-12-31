@@ -33,19 +33,31 @@ Solo necesitas tener instalado **Rust** (mediante [rustup](https://rustup.rs/)).
 
 ### Dependencias del sistema en Linux
 
-Al usar `eframe` (ventana gráfica) y `rfd` (diálogos nativos de archivos), en distribuciones Linux basadas en Debian/Ubuntu asegúrate de tener las librerías de desarrollo necesarias:
+Al usar `eframe` (ventana gráfica) y `rfd` (diálogos nativos de archivos), asegúrate de tener las librerías necesarias según tu distribución:
+
+**Debian / Ubuntu:**
 
 ```bash
 sudo apt update
 sudo apt install -y build-essential pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
 ```
 
-*(En Fedora/Arch, instala los paquetes equivalentes de `gtk3-devel`, `libxkbcommon-devel`, `wayland-devel` y `mesa-libGL-devel`.)*
+**Arch Linux / CachyOS:**
+
+Los paquetes no llevan sufijo `-devel` (las cabeceras vienen incluidas en el paquete principal), `pkg-config` lo provee `pkgconf` (incluido en `base-devel`) y `mesa-libGL` corresponde a `mesa` + `libglvnd`:
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 libxkbcommon wayland mesa libglvnd xdg-desktop-portal
+```
+
+*(Nota: en este proyecto `rfd` 0.15 usa `xdg-desktop-portal` mediante `ashpd` por defecto en lugar de enlazar directamente con GTK3, por lo que `gtk3` solo es necesario si se activa esa feature.)*
+
+**Fedora:** instala `gtk3-devel`, `libxkbcommon-devel`, `wayland-devel` y `mesa-libGL-devel`.
 
 ### Compilar y ejecutar
 
 ```bash
-git clone <URL-de-tu-repositorio>
+git clone https://github.com/glimp-ly/PowerData.git
 cd PowerData
 cargo run --release
 ```
