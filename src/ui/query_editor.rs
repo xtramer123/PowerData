@@ -4,7 +4,7 @@
 use crate::data::expr::function_names;
 use crate::data::query::{Query, StepError};
 use crate::data::table::Table;
-use crate::data::transform::{AggOp, Aggregation, FilterOp, Step, TextOp};
+use crate::data::transform::{profile_column, AggOp, Aggregation, FilterOp, Step, TextOp};
 use crate::ui::table_grid::{render_table_grid, GridAction};
 use eframe::egui;
 
@@ -14,6 +14,8 @@ pub struct QueryEditor {
     /// Number of steps applied for preview (0 = Origen, steps.len() = all).
     pub applied_steps: usize,
     pub selected_col: Option<String>,
+    show_profile: bool,
+    profile_full: bool,
     cached_table: Result<Table, StepError>,
     modal: Option<EditorModal>,
 }
@@ -41,9 +43,37 @@ enum EditorModal {
         keep: bool,
         count: String,
     },
+    BottomN {
+        keep: bool,
+        count: String,
+    },
     CustomColumn {
         name: String,
         expression: String,
+    },
+    ConditionalColumn {
+        name: String,
+        source_col: String,
+        op: FilterOp,
+        compare_value: String,
+        then_value: String,
+        else_value: String,
+    },
+    MergeColumns {
+        selected: Vec<String>,
+        separator: String,
+        new_name: String,
+    },
+    Unpivot {
+        other_columns: bool,
+        selected: Vec<String>,
+        attribute_name: String,
+        value_name: String,
+    },
+    Pivot {
+        names_col: String,
+        values_col: String,
+        agg: AggOp,
     },
     GroupBy {
         key_col: String,
@@ -62,6 +92,8 @@ impl QueryEditor {
             active_query,
             applied_steps,
             selected_col: None,
+            show_profile: true,
+            profile_full: false,
             cached_table: Ok(Table::default()),
             modal: None,
         };
@@ -112,20 +144,24 @@ impl QueryEditor {
                 ui.horizontal(|ui| {
                     if ui
                         .button(
-                            egui::RichText::new("✔ Cerrar y aplicar")
+                            egui::RichText::new("Cerrar y aplicar")
                                 .strong()
-                                .color(egui::Color32::from_rgb(130, 220, 140)),
+                                .color(if ui.visuals().dark_mode {
+                                    egui::Color32::from_rgb(134, 239, 172)
+                                } else {
+                                    egui::Color32::from_rgb(21, 128, 61)
+                                }),
                         )
                         .clicked()
                     {
                         close_result = Some(true);
                     }
-                    if ui.button("✖ Descartar").clicked() {
+                    if ui.button("Descartar").clicked() {
                         close_result = Some(false);
                     }
                     ui.separator();
 
-                    if ui.button("🔄 Actualizar").clicked() {
+                    if ui.button("Actualizar").clicked() {
                         if let Some(q) = self.queries.get_mut(self.active_query) {
                             let _ = q.refresh();
                             self.recompute();
@@ -133,30 +169,48 @@ impl QueryEditor {
                     }
 
                     ui.separator();
-                    if ui.button("⬆ Usar 1ª fila como encabezado").clicked() {
+                    if ui.button("1a fila = encabezado").clicked() {
                         self.push_step(Step::PromoteHeaders);
                     }
-                    if ui.button("⬇ Degradar encabezados").clicked() {
+                    if ui.button("Degradar encabezado").clicked() {
                         self.push_step(Step::DemoteHeaders);
                     }
 
                     ui.separator();
-                    ui.menu_button("🗑 Quitar filas", |ui| {
-                        if ui.button("Quitar filas superiores...").clicked() {
-                            self.modal = Some(EditorModal::TopN {
-                                keep: false,
-                                count: "1".into(),
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Conservar filas superiores...").clicked() {
+                    ui.menu_button("Filas", |ui| {
+                        if ui.button("Conservar primeras filas...").clicked() {
                             self.modal = Some(EditorModal::TopN {
                                 keep: true,
                                 count: "10".into(),
                             });
                             ui.close_menu();
                         }
+                        if ui.button("Quitar primeras filas...").clicked() {
+                            self.modal = Some(EditorModal::TopN {
+                                keep: false,
+                                count: "1".into(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Conservar últimas filas...").clicked() {
+                            self.modal = Some(EditorModal::BottomN {
+                                keep: true,
+                                count: "10".into(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Quitar últimas filas...").clicked() {
+                            self.modal = Some(EditorModal::BottomN {
+                                keep: false,
+                                count: "1".into(),
+                            });
+                            ui.close_menu();
+                        }
                         ui.separator();
+                        if ui.button("Invertir filas").clicked() {
+                            self.push_step(Step::ReverseRows);
+                            ui.close_menu();
+                        }
                         if ui.button("Quitar filas en blanco").clicked() {
                             self.push_step(Step::RemoveBlankRows);
                             ui.close_menu();
@@ -180,6 +234,9 @@ impl QueryEditor {
                             ui.close_menu();
                         }
                     });
+
+                    ui.separator();
+                    ui.toggle_value(&mut self.show_profile, "Perfil de columna");
                 });
 
                 ui.add_space(4.0);
@@ -187,7 +244,7 @@ impl QueryEditor {
                     let has_col = self.selected_or_first_col().is_some();
 
                     ui.add_enabled_ui(has_col, |ui| {
-                        if ui.button("🔍 Filtrar").clicked() {
+                        if ui.button("Filtrar").clicked() {
                             if let Some(col) = self.selected_or_first_col() {
                                 self.modal = Some(EditorModal::Filter {
                                     column: col,
@@ -196,7 +253,7 @@ impl QueryEditor {
                                 });
                             }
                         }
-                        if ui.button("✂ Dividir columna").clicked() {
+                        if ui.button("Dividir col.").clicked() {
                             if let Some(col) = self.selected_or_first_col() {
                                 self.modal = Some(EditorModal::Split {
                                     column: col,
@@ -204,7 +261,7 @@ impl QueryEditor {
                                 });
                             }
                         }
-                        if ui.button("🔁 Reemplazar valores").clicked() {
+                        if ui.button("Reemplazar").clicked() {
                             if let Some(col) = self.selected_or_first_col() {
                                 self.modal = Some(EditorModal::Replace {
                                     column: col,
@@ -213,7 +270,7 @@ impl QueryEditor {
                                 });
                             }
                         }
-                        ui.menu_button("Aa Formato", |ui| {
+                        ui.menu_button("Transformar", |ui| {
                             for op in TextOp::ALL {
                                 if ui.button(op.label()).clicked() {
                                     if let Some(col) = self.selected_or_first_col() {
@@ -229,8 +286,54 @@ impl QueryEditor {
                                 }
                                 ui.close_menu();
                             }
+                            if ui.button("Rellenar hacia arriba").clicked() {
+                                if let Some(col) = self.selected_or_first_col() {
+                                    self.push_step(Step::FillUp(col));
+                                }
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Combinar columnas...").clicked() {
+                                let initial = self.selected_or_first_col().into_iter().collect();
+                                self.modal = Some(EditorModal::MergeColumns {
+                                    selected: initial,
+                                    separator: " - ".into(),
+                                    new_name: "Combinada".into(),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Anular dinamización (Unpivot)...").clicked() {
+                                let initial = self.selected_or_first_col().into_iter().collect();
+                                self.modal = Some(EditorModal::Unpivot {
+                                    other_columns: false,
+                                    selected: initial,
+                                    attribute_name: "Atributo".into(),
+                                    value_name: "Valor".into(),
+                                });
+                                ui.close_menu();
+                            }
+                            if ui.button("Columna dinámica (Pivot)...").clicked() {
+                                let names = self.selected_or_first_col().unwrap_or_default();
+                                let vals = self
+                                    .cached_table
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|t| {
+                                        t.columns
+                                            .iter()
+                                            .find(|c| c.name != names)
+                                            .map(|c| c.name.clone())
+                                    })
+                                    .unwrap_or_else(|| names.clone());
+                                self.modal = Some(EditorModal::Pivot {
+                                    names_col: names,
+                                    values_col: vals,
+                                    agg: AggOp::Sum,
+                                });
+                                ui.close_menu();
+                            }
                         });
-                        if ui.button("✖ Quitar col.").clicked() {
+                        if ui.button("Quitar col.").clicked() {
                             if let Some(col) = self.selected_or_first_col() {
                                 self.push_step(Step::RemoveColumns(vec![col]));
                                 self.selected_col = None;
@@ -239,7 +342,7 @@ impl QueryEditor {
                     });
 
                     ui.separator();
-                    if ui.button("Σ Agrupar por...").clicked() {
+                    if ui.button("Agrupar por...").clicked() {
                         if let Some(col) = self.selected_or_first_col() {
                             self.modal = Some(EditorModal::GroupBy {
                                 key_col: col.clone(),
@@ -249,18 +352,34 @@ impl QueryEditor {
                             });
                         }
                     }
-                    if ui.button("fx Columna personalizada...").clicked() {
-                        self.modal = Some(EditorModal::CustomColumn {
-                            name: "Personalizada".into(),
-                            expression: String::new(),
-                        });
-                    }
-                    if ui.button("# Índice").clicked() {
-                        self.push_step(Step::AddIndexColumn {
-                            name: "Índice".into(),
-                            start: 1,
-                        });
-                    }
+                    ui.menu_button("Agregar columna", |ui| {
+                        if ui.button("Columna personalizada (fx)...").clicked() {
+                            self.modal = Some(EditorModal::CustomColumn {
+                                name: "Personalizada".into(),
+                                expression: String::new(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Columna condicional...").clicked() {
+                            let src = self.selected_or_first_col().unwrap_or_default();
+                            self.modal = Some(EditorModal::ConditionalColumn {
+                                name: "Condicional".into(),
+                                source_col: src,
+                                op: FilterOp::GreaterThan,
+                                compare_value: "0".into(),
+                                then_value: "Sí".into(),
+                                else_value: "No".into(),
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Columna de índice (1..N)").clicked() {
+                            self.push_step(Step::AddIndexColumn {
+                                name: "Índice".into(),
+                                start: 1,
+                            });
+                            ui.close_menu();
+                        }
+                    });
                 });
             });
 
@@ -294,7 +413,7 @@ impl QueryEditor {
                 let mut switch_to = None;
                 for (i, q) in self.queries.iter().enumerate() {
                     if ui
-                        .selectable_label(i == self.active_query, format!("📋 {}", q.name))
+                        .selectable_label(i == self.active_query, q.name.as_str())
                         .clicked()
                     {
                         switch_to = Some(i);
@@ -391,11 +510,65 @@ impl QueryEditor {
                 });
             });
 
-        // Center data grid
+        // Center data grid (+ optional Power Query Data Profiling bar)
         egui::CentralPanel::default().show(ctx, |ui| {
             let mut pending_action = None;
             match &self.cached_table {
                 Ok(t) => {
+                    if self.show_profile {
+                        if let Some(col_name) = self.selected_or_first_col() {
+                            let max_rows = (!self.profile_full).then_some(1000);
+                            if let Some(prof) = profile_column(t, &col_name, max_rows) {
+                                ui.group(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let tot = prof.total.max(1) as f64;
+                                        ui.strong(format!("Perfil: {col_name}"));
+                                        ui.separator();
+                                        ui.label(format!(
+                                            "Válidos: {:.0}% ({})",
+                                            prof.valid as f64 * 100.0 / tot,
+                                            prof.valid
+                                        ));
+                                        ui.label(format!(
+                                            "Vacíos: {:.0}% ({})",
+                                            prof.empty as f64 * 100.0 / tot,
+                                            prof.empty
+                                        ));
+                                        ui.label(format!(
+                                            "Errores: {:.0}% ({})",
+                                            prof.errors as f64 * 100.0 / tot,
+                                            prof.errors
+                                        ));
+                                        ui.separator();
+                                        ui.label(format!("Distintos: {}", prof.distinct));
+                                        ui.label(format!("Únicos: {}", prof.unique));
+                                        if let Some(mn) = &prof.min {
+                                            ui.label(format!("Mín: {mn}"));
+                                        }
+                                        if let Some(mx) = &prof.max {
+                                            ui.label(format!("Máx: {mx}"));
+                                        }
+                                        if let Some(mean) = prof.mean {
+                                            ui.label(format!("Prom: {mean:.2}"));
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let lbl = if self.profile_full {
+                                                    "Base: todo"
+                                                } else {
+                                                    "Base: 1000 filas"
+                                                };
+                                                if ui.small_button(lbl).clicked() {
+                                                    self.profile_full = !self.profile_full;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        }
+                    }
                     pending_action =
                         render_table_grid(ui, t, self.selected_col.as_deref(), true);
                 }
@@ -670,6 +843,257 @@ impl QueryEditor {
                                 step_to_push = Some(Step::AddCustomColumn {
                                     name: name.trim().to_string(),
                                     expression: expression.clone(),
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            EditorModal::BottomN { keep, count } => {
+                let title = if *keep {
+                    "Conservar últimas filas"
+                } else {
+                    "Quitar últimas filas"
+                };
+                egui::Window::new(title)
+                    .collapsible(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Número de filas:");
+                            ui.text_edit_singleline(count);
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let parsed = count.trim().parse::<usize>().ok();
+                            if ui.add_enabled(parsed.is_some(), egui::Button::new("Aceptar")).clicked() {
+                                let n = parsed.unwrap();
+                                step_to_push = Some(if *keep {
+                                    Step::KeepBottomRows(n)
+                                } else {
+                                    Step::RemoveBottomRows(n)
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            EditorModal::ConditionalColumn {
+                name,
+                source_col,
+                op,
+                compare_value,
+                then_value,
+                else_value,
+            } => {
+                egui::Window::new("Columna condicional")
+                    .collapsible(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Nombre nueva columna:");
+                            ui.text_edit_singleline(name);
+                        });
+                        egui::ComboBox::from_label("Si columna")
+                            .selected_text(source_col.as_str())
+                            .show_ui(ui, |ui| {
+                                for c in &cols {
+                                    ui.selectable_value(source_col, c.clone(), c);
+                                }
+                            });
+                        egui::ComboBox::from_label("Operador")
+                            .selected_text(op.label())
+                            .show_ui(ui, |ui| {
+                                for cand in FilterOp::ALL {
+                                    ui.selectable_value(op, cand, cand.label());
+                                }
+                            });
+                        if op.needs_value() {
+                            ui.horizontal(|ui| {
+                                ui.label("Valor:");
+                                ui.text_edit_singleline(compare_value);
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Entonces:");
+                            ui.text_edit_singleline(then_value);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Si no:");
+                            ui.text_edit_singleline(else_value);
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let ok = !name.trim().is_empty() && !source_col.is_empty();
+                            if ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked() {
+                                step_to_push = Some(Step::ConditionalColumn {
+                                    name: name.trim().to_string(),
+                                    source_col: source_col.clone(),
+                                    op: *op,
+                                    compare_value: compare_value.clone(),
+                                    then_value: then_value.clone(),
+                                    else_value: else_value.clone(),
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            EditorModal::MergeColumns {
+                selected,
+                separator,
+                new_name,
+            } => {
+                egui::Window::new("Combinar columnas")
+                    .collapsible(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .show(ctx, |ui| {
+                        ui.label("Selecciona las columnas:");
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for c in &cols {
+                                let mut checked = selected.contains(c);
+                                if ui.checkbox(&mut checked, c).changed() {
+                                    if checked && !selected.contains(c) {
+                                        selected.push(c.clone());
+                                    } else if !checked {
+                                        selected.retain(|x| x != c);
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Separador:");
+                            ui.text_edit_singleline(separator);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Nombre nueva columna:");
+                            ui.text_edit_singleline(new_name);
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let ok = !selected.is_empty() && !new_name.trim().is_empty();
+                            if ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked() {
+                                step_to_push = Some(Step::MergeColumns {
+                                    columns: selected.clone(),
+                                    separator: separator.clone(),
+                                    new_name: new_name.trim().to_string(),
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            EditorModal::Unpivot {
+                other_columns,
+                selected,
+                attribute_name,
+                value_name,
+            } => {
+                egui::Window::new("Anular dinamización (Unpivot)")
+                    .collapsible(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .show(ctx, |ui| {
+                        ui.checkbox(other_columns, "Anular las otras columnas (conservar las marcadas)");
+                        egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            for c in &cols {
+                                let mut checked = selected.contains(c);
+                                if ui.checkbox(&mut checked, c).changed() {
+                                    if checked && !selected.contains(c) {
+                                        selected.push(c.clone());
+                                    } else if !checked {
+                                        selected.retain(|x| x != c);
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Columna atributo:");
+                            ui.text_edit_singleline(attribute_name);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Columna valor:");
+                            ui.text_edit_singleline(value_name);
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let ok = !attribute_name.trim().is_empty() && !value_name.trim().is_empty() && (*other_columns || !selected.is_empty());
+                            if ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked() {
+                                step_to_push = Some(if *other_columns {
+                                    Step::UnpivotOtherColumns {
+                                        keep_columns: selected.clone(),
+                                        attribute_name: attribute_name.trim().to_string(),
+                                        value_name: value_name.trim().to_string(),
+                                    }
+                                } else {
+                                    Step::UnpivotColumns {
+                                        columns: selected.clone(),
+                                        attribute_name: attribute_name.trim().to_string(),
+                                        value_name: value_name.trim().to_string(),
+                                    }
+                                });
+                                keep_open = false;
+                            }
+                            if ui.button("Cancelar").clicked() {
+                                keep_open = false;
+                            }
+                        });
+                    });
+            }
+            EditorModal::Pivot {
+                names_col,
+                values_col,
+                agg,
+            } => {
+                egui::Window::new("Columna dinámica (Pivot)")
+                    .collapsible(false)
+                    .pivot(egui::Align2::CENTER_CENTER)
+                    .default_pos(ctx.screen_rect().center())
+                    .show(ctx, |ui| {
+                        egui::ComboBox::from_label("Columna de nombres")
+                            .selected_text(names_col.as_str())
+                            .show_ui(ui, |ui| {
+                                for c in &cols {
+                                    ui.selectable_value(names_col, c.clone(), c);
+                                }
+                            });
+                        egui::ComboBox::from_label("Columna de valores")
+                            .selected_text(values_col.as_str())
+                            .show_ui(ui, |ui| {
+                                for c in &cols {
+                                    ui.selectable_value(values_col, c.clone(), c);
+                                }
+                            });
+                        egui::ComboBox::from_label("Agregación")
+                            .selected_text(agg.label())
+                            .show_ui(ui, |ui| {
+                                for op in AggOp::ALL {
+                                    ui.selectable_value(agg, op, op.label());
+                                }
+                            });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            let ok = !names_col.is_empty() && !values_col.is_empty() && names_col != values_col;
+                            if ui.add_enabled(ok, egui::Button::new("Aceptar")).clicked() {
+                                step_to_push = Some(Step::PivotColumn {
+                                    names_column: names_col.clone(),
+                                    values_column: values_col.clone(),
+                                    agg: *agg,
                                 });
                                 keep_open = false;
                             }

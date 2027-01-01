@@ -47,8 +47,8 @@ impl DataType {
             DataType::Integer => "123",
             DataType::Decimal => "1.2",
             DataType::Boolean => "V/F",
-            DataType::Date => "📅",
-            DataType::DateTime => "📅🕒",
+            DataType::Date => "FECHA",
+            DataType::DateTime => "F/H",
         }
     }
 

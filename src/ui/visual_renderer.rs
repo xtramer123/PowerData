@@ -4,9 +4,10 @@
 
 use crate::data::dax::{eval_dax, parse_dax, DaxContext, Measure};
 use crate::data::table::{Relationship, Table};
-use crate::data::value::{format_float, Value};
+use crate::data::value::Value;
 use crate::pbix::{AggFunc, VisualContainer};
 use eframe::egui;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::TAU;
 
@@ -28,21 +29,47 @@ pub struct VisualCatalogItem {
 }
 
 pub const VISUAL_CATALOG: &[VisualCatalogItem] = &[
-    VisualCatalogItem { vtype: "clusteredColumnChart", short_label: "📊 Columnas", full_name: "Gráfico de columnas agrupadas" },
-    VisualCatalogItem { vtype: "barChart", short_label: "📉 Barras", full_name: "Gráfico de barras" },
-    VisualCatalogItem { vtype: "lineChart", short_label: "📈 Líneas", full_name: "Gráfico de líneas" },
-    VisualCatalogItem { vtype: "areaChart", short_label: "⛰ Área", full_name: "Gráfico de áreas" },
-    VisualCatalogItem { vtype: "pieChart", short_label: "🥧 Circular", full_name: "Gráfico circular" },
-    VisualCatalogItem { vtype: "donutChart", short_label: "🍩 Anillos", full_name: "Gráfico de anillos" },
-    VisualCatalogItem { vtype: "scatterChart", short_label: "🔵 Dispersión", full_name: "Gráfico de dispersión" },
-    VisualCatalogItem { vtype: "gauge", short_label: "⏱ Medidor", full_name: "Medidor (Gauge)" },
-    VisualCatalogItem { vtype: "card", short_label: "🔢 Tarjeta", full_name: "Tarjeta KPI" },
-    VisualCatalogItem { vtype: "multiRowCard", short_label: "📇 Multi-tarjeta", full_name: "Tarjeta de varias filas" },
-    VisualCatalogItem { vtype: "tableEx", short_label: "📋 Tabla", full_name: "Tabla" },
-    VisualCatalogItem { vtype: "matrix", short_label: "⊞ Matriz", full_name: "Matriz (Tabla dinámica)" },
-    VisualCatalogItem { vtype: "slicer", short_label: "🎛 Segmentación", full_name: "Segmentación de datos" },
-    VisualCatalogItem { vtype: "filledMap", short_label: "🗺 Mapa", full_name: "Mapa coroplético / burbujas" },
+    VisualCatalogItem { vtype: "clusteredColumnChart", short_label: "Columnas", full_name: "Gráfico de columnas agrupadas" },
+    VisualCatalogItem { vtype: "stackedColumnChart", short_label: "Col. apiladas", full_name: "Gráfico de columnas apiladas" },
+    VisualCatalogItem { vtype: "hundredPercentStackedColumnChart", short_label: "Col. 100%", full_name: "Columnas 100% apiladas" },
+    VisualCatalogItem { vtype: "barChart", short_label: "Barras", full_name: "Gráfico de barras" },
+    VisualCatalogItem { vtype: "stackedBarChart", short_label: "Barras apil.", full_name: "Gráfico de barras apiladas" },
+    VisualCatalogItem { vtype: "lineChart", short_label: "Líneas", full_name: "Gráfico de líneas" },
+    VisualCatalogItem { vtype: "areaChart", short_label: "Área", full_name: "Gráfico de áreas" },
+    VisualCatalogItem { vtype: "lineClusteredColumnComboChart", short_label: "Combinado", full_name: "Columnas agrupadas y líneas" },
+    VisualCatalogItem { vtype: "pieChart", short_label: "Circular", full_name: "Gráfico circular" },
+    VisualCatalogItem { vtype: "donutChart", short_label: "Anillos", full_name: "Gráfico de anillos" },
+    VisualCatalogItem { vtype: "funnel", short_label: "Embudo", full_name: "Gráfico de embudo" },
+    VisualCatalogItem { vtype: "treemap", short_label: "Rectángulos", full_name: "Gráfico de rectángulos (Treemap)" },
+    VisualCatalogItem { vtype: "waterfallChart", short_label: "Cascada", full_name: "Gráfico de cascada" },
+    VisualCatalogItem { vtype: "scatterChart", short_label: "Dispersión", full_name: "Gráfico de dispersión" },
+    VisualCatalogItem { vtype: "gauge", short_label: "Medidor", full_name: "Medidor (Gauge)" },
+    VisualCatalogItem { vtype: "kpi", short_label: "KPI", full_name: "Indicador KPI" },
+    VisualCatalogItem { vtype: "card", short_label: "Tarjeta", full_name: "Tarjeta KPI" },
+    VisualCatalogItem { vtype: "multiRowCard", short_label: "Multi-tarjeta", full_name: "Tarjeta de varias filas" },
+    VisualCatalogItem { vtype: "tableEx", short_label: "Tabla", full_name: "Tabla" },
+    VisualCatalogItem { vtype: "matrix", short_label: "Matriz", full_name: "Matriz (Tabla dinámica)" },
+    VisualCatalogItem { vtype: "slicer", short_label: "Segmentación", full_name: "Segmentación de datos" },
+    VisualCatalogItem { vtype: "filledMap", short_label: "Mapa", full_name: "Mapa coroplético / burbujas" },
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualNumberFormat {
+    pub decimals: u8,
+    pub show_all: bool,
+}
+
+impl VisualNumberFormat {
+    pub const DEFAULT: Self = Self {
+        decimals: 2,
+        show_all: false,
+    };
+}
+
+thread_local! {
+    static ACTIVE_NUM_FMT: std::cell::Cell<VisualNumberFormat> =
+        const { std::cell::Cell::new(VisualNumberFormat::DEFAULT) };
+}
 
 pub fn draw_visual(
     ui: &mut egui::Ui,
@@ -55,7 +82,17 @@ pub fn draw_visual(
     measures: &[Measure],
     relationships: &[Relationship],
     filters: &mut ActiveFilters,
+    num_fmt: VisualNumberFormat,
 ) {
+    let prev_fmt = ACTIVE_NUM_FMT.with(|c| c.replace(num_fmt));
+    struct RestoreNumFmt(VisualNumberFormat);
+    impl Drop for RestoreNumFmt {
+        fn drop(&mut self) {
+            ACTIVE_NUM_FMT.with(|c| c.set(self.0));
+        }
+    }
+    let _restore_fmt = RestoreNumFmt(prev_fmt);
+
     // Card background & border
     painter.rect_filled(rect, 4.0, egui::Color32::WHITE);
     let stroke = if is_selected {
@@ -107,21 +144,37 @@ pub fn draw_visual(
 
     match visual.visual_type.as_str() {
         "card" => draw_card(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
+        "kpi" => draw_kpi(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
         "multiRowCard" => draw_multi_card(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
         "clusteredColumnChart" | "columnChart" => {
-            draw_column_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
+            draw_column_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
+        }
+        "stackedColumnChart" => {
+            draw_stacked_column_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent, false);
+        }
+        "hundredPercentStackedColumnChart" => {
+            draw_stacked_column_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent, true);
         }
         "barChart" | "clusteredBarChart" => {
-            draw_bar_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
+            draw_bar_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
+        }
+        "stackedBarChart" => {
+            draw_stacked_bar_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
         }
         "lineChart" | "areaChart" => {
             let filled = visual.visual_type == "areaChart";
             draw_line_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent, filled);
         }
+        "lineClusteredColumnComboChart" => {
+            draw_combo_chart(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent);
+        }
         "pieChart" | "donutChart" => {
             let donut = visual.visual_type == "donutChart";
             draw_pie_chart(painter, body, visual, scale, loaded_tables, measures, relationships, filters, donut);
         }
+        "funnel" => draw_funnel(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
+        "treemap" => draw_treemap(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters),
+        "waterfallChart" => draw_waterfall(ui, painter, body, visual, scale, loaded_tables, measures, relationships, filters, accent),
         "gauge" => draw_gauge(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
         "scatterChart" => draw_scatter(painter, body, visual, scale, loaded_tables, relationships, filters, accent),
         "tableEx" | "matrix" => draw_table(painter, body, visual, scale, loaded_tables, measures, relationships, filters),
@@ -187,19 +240,38 @@ fn filtered_row_indices(
     relationships: &[Relationship],
     filters: &ActiveFilters,
 ) -> Vec<usize> {
-    if relationships.is_empty() || filters.values().all(|s| s.is_empty()) {
-        return direct_filtered_rows(table, filters);
-    }
+    filtered_row_indices_with_override(table, all_tables, relationships, filters, None)
+}
 
-    let mut map: HashMap<&str, Vec<usize>> = all_tables
+fn propagate_table_filters<'a>(
+    all_tables: &'a [Table],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+    override_table_rows: Option<(&str, &[usize])>,
+) -> HashMap<&'a str, Vec<usize>> {
+    let mut map: HashMap<&'a str, Vec<usize>> = all_tables
         .iter()
         .map(|t| (t.name.as_str(), direct_filtered_rows(t, filters)))
         .collect();
+    if let Some((ot, orows)) = override_table_rows {
+        if let Some(target) = all_tables.iter().find(|t| t.name == ot) {
+            map.insert(target.name.as_str(), orows.to_vec());
+        }
+    }
+
+    if relationships.is_empty()
+        || (override_table_rows.is_none() && filters.values().all(|s| s.is_empty()))
+    {
+        return map;
+    }
 
     // Propagate filters across relationships (bidirectional fixpoint)
     for _ in 0..all_tables.len().max(1) {
         let mut changed = false;
         for rel in relationships {
+            if rel.from_table == rel.to_table {
+                continue;
+            }
             let Some(t_from) = all_tables.iter().find(|t| t.name == rel.from_table) else {
                 continue;
             };
@@ -254,7 +326,18 @@ fn filtered_row_indices(
         }
     }
 
-    map.remove(table.name.as_str())
+    map
+}
+
+fn filtered_row_indices_with_override(
+    table: &Table,
+    all_tables: &[Table],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+    override_table_rows: Option<(&str, &[usize])>,
+) -> Vec<usize> {
+    propagate_table_filters(all_tables, relationships, filters, override_table_rows)
+        .remove(table.name.as_str())
         .unwrap_or_else(|| direct_filtered_rows(table, filters))
 }
 
@@ -296,28 +379,41 @@ fn eval_measure_for_filters(
     override_table_rows: Option<(&str, &[usize])>,
 ) -> Option<f64> {
     let parsed = parse_dax(&measure.expression).ok()?;
-    let mut rfs: Vec<(String, Vec<usize>)> = tables
+    let propagated = propagate_table_filters(tables, relationships, filters, override_table_rows);
+    let borrowed: Vec<(&str, Vec<usize>)> = tables
         .iter()
-        .map(|t| (t.name.clone(), filtered_row_indices(t, tables, relationships, filters)))
+        .map(|t| {
+            let rows = propagated
+                .get(t.name.as_str())
+                .cloned()
+                .unwrap_or_else(|| (0..t.row_count()).collect());
+            (t.name.as_str(), rows)
+        })
         .collect();
-    if let Some((ot, orows)) = override_table_rows {
-        if let Some((_, slot)) = rfs.iter_mut().find(|(n, _)| n == ot) {
-            *slot = orows.to_vec();
-        }
-    }
-    let borrowed: Vec<(&str, Vec<usize>)> = rfs.iter().map(|(n, r)| (n.as_str(), r.clone())).collect();
     let ctx = DaxContext {
         tables,
         measures,
         relationships,
         row_ctx: None,
         row_filters: &borrowed,
+        vars: &[],
     };
     eval_dax(&parsed, &ctx).ok()?.as_f64()
 }
 
 fn compute_series(
     visual: &VisualContainer,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+) -> Option<Vec<(String, f64)>> {
+    compute_series_for_y(visual, 0, tables, measures, relationships, filters)
+}
+
+fn compute_series_for_y(
+    visual: &VisualContainer,
+    y_idx: usize,
     tables: &[Table],
     measures: &[Measure],
     relationships: &[Relationship],
@@ -331,7 +427,7 @@ fn compute_series(
     let (t, x_idx) = resolve_col(tables, x_ref)?;
     let rows = filtered_row_indices(t, tables, relationships, filters);
 
-    let y_binding = visual.bindings.y_axis.first();
+    let y_binding = visual.bindings.y_axis.get(y_idx);
     if let Some((yr, _)) = y_binding {
         if let Some(m) = find_measure(measures, yr) {
             let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -356,6 +452,36 @@ fn compute_series(
                 .collect();
             out.truncate(12);
             return Some(out);
+        }
+    }
+
+    if let Some((yr, func)) = y_binding {
+        if let Some((yt, yi)) = resolve_col(tables, yr) {
+            if yt.name != t.name {
+                // Cross-table plain-column aggregation via relationships
+                let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+                for r in rows {
+                    let key = t.columns[x_idx].values[r].display();
+                    groups.entry(key).or_default().push(r);
+                }
+                let mut out: Vec<(String, f64)> = groups
+                    .into_iter()
+                    .map(|(k, r_idx)| {
+                        let linked = filtered_row_indices_with_override(
+                            yt,
+                            tables,
+                            relationships,
+                            filters,
+                            Some((&t.name, &r_idx)),
+                        );
+                        let vals: Vec<&Value> =
+                            linked.iter().map(|&lr| &yt.columns[yi].values[lr]).collect();
+                        (k, aggregate_values(&vals, *func))
+                    })
+                    .collect();
+                out.truncate(12);
+                return Some(out);
+            }
         }
     }
 
@@ -410,13 +536,7 @@ fn compute_legend_series(
     let y_binding = visual.bindings.y_axis.first();
     let measure = y_binding.and_then(|(yr, _)| find_measure(measures, yr));
     let y_info = y_binding.and_then(|(yr, func)| {
-        resolve_col(tables, yr).and_then(|(yt, yi)| {
-            if yt.name == t.name {
-                Some((yi, *func))
-            } else {
-                None
-            }
-        })
+        resolve_col(tables, yr).map(|(yt, yi)| (yt, yi, *func))
     });
 
     let mut legend_keys: Vec<String> = Vec::new();
@@ -462,13 +582,27 @@ fn compute_legend_series(
                         Some((&t.name, r_idx)),
                     )
                     .unwrap_or(0.0)
+                } else if let Some((yt, yi, func)) = y_info {
+                    if yt.name == t.name {
+                        let cell_vals: Vec<&Value> =
+                            r_idx.iter().map(|&r| &yt.columns[yi].values[r]).collect();
+                        aggregate_values(&cell_vals, func)
+                    } else {
+                        let linked = filtered_row_indices_with_override(
+                            yt,
+                            tables,
+                            relationships,
+                            filters,
+                            Some((&t.name, r_idx)),
+                        );
+                        let cell_vals: Vec<&Value> =
+                            linked.iter().map(|&lr| &yt.columns[yi].values[lr]).collect();
+                        aggregate_values(&cell_vals, func)
+                    }
                 } else {
-                    let func = y_info.map(|(_, f)| f).unwrap_or(AggFunc::Count);
-                    let cell_vals: Vec<&Value> = match y_info {
-                        Some((yi, _)) => r_idx.iter().map(|&r| &t.columns[yi].values[r]).collect(),
-                        None => r_idx.iter().map(|&r| &t.columns[x_idx].values[r]).collect(),
-                    };
-                    aggregate_values(&cell_vals, func)
+                    let cell_vals: Vec<&Value> =
+                        r_idx.iter().map(|&r| &t.columns[x_idx].values[r]).collect();
+                    aggregate_values(&cell_vals, AggFunc::Count)
                 }
             } else {
                 0.0
@@ -522,6 +656,539 @@ fn draw_empty_hint(painter: &egui::Painter, body: egui::Rect, scale: f32, msg: &
     );
 }
 
+fn interact_item(
+    ui: &egui::Ui,
+    visual: &VisualContainer,
+    item_rect: egui::Rect,
+    category: &str,
+    tooltip_text: String,
+    filters: &mut ActiveFilters,
+) -> bool {
+    let x_ref = visual.bindings.x_axis.as_deref();
+    let is_dimmed = x_ref
+        .and_then(|xr| filters.get(xr))
+        .is_some_and(|set| !set.is_empty() && !set.contains(category));
+    if ui.rect_contains_pointer(item_rect) {
+        egui::show_tooltip_at_pointer(
+            ui.ctx(),
+            ui.layer_id(),
+            ui.id().with(("vtip", &visual.id)),
+            |ui| {
+                ui.label(tooltip_text);
+            },
+        );
+        if ui.input(|i| i.pointer.primary_clicked()) {
+            if let Some(xr) = x_ref {
+                let entry = filters.entry(xr.to_string()).or_default();
+                if entry.contains(category) {
+                    entry.remove(category);
+                    if entry.is_empty() {
+                        filters.remove(xr);
+                    }
+                } else {
+                    entry.clear();
+                    entry.insert(category.to_string());
+                }
+            }
+        }
+    }
+    is_dimmed
+}
+
+fn maybe_dim(color: egui::Color32, dimmed: bool) -> egui::Color32 {
+    if dimmed {
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85)
+    } else {
+        color
+    }
+}
+
+pub fn format_visual_num_with(f: f64, cfg: VisualNumberFormat) -> String {
+    if !f.is_finite() || cfg.show_all {
+        return f.to_string();
+    }
+    let add_commas = |int_part: &str| -> String {
+        let mut rev = String::new();
+        for (i, ch) in int_part.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                rev.push(',');
+            }
+            rev.push(ch);
+        }
+        rev.chars().rev().collect()
+    };
+    let d = (cfg.decimals as usize).min(10);
+    let abs = f.abs();
+    if (d == 0 || (abs - abs.round()).abs() < 1e-9) && abs < 1e15 {
+        let r = abs.round() as i64;
+        let sign = if f < 0.0 && r != 0 { "-" } else { "" };
+        return format!("{sign}{}", add_commas(&r.to_string()));
+    }
+    let s = format!("{abs:.d$}");
+    let (int_p, dec_p) = s.split_once('.').unwrap_or((s.as_str(), ""));
+    let dec_p = dec_p.trim_end_matches('0');
+    let is_zero = int_p.bytes().all(|b| b == b'0') && dec_p.is_empty();
+    let sign = if f < 0.0 && !is_zero { "-" } else { "" };
+    let grouped = add_commas(int_p);
+    if dec_p.is_empty() {
+        format!("{sign}{grouped}")
+    } else {
+        format!("{sign}{grouped}.{dec_p}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_visual_num(f: f64) -> String {
+    ACTIVE_NUM_FMT.with(|c| format_visual_num_with(f, c.get()))
+}
+
+fn draw_kpi(
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &ActiveFilters,
+    accent: egui::Color32,
+) {
+    let eval_y = |idx: usize| -> Option<f64> {
+        let (yr, func) = visual.bindings.y_axis.get(idx)?;
+        if let Some(m) = find_measure(measures, yr) {
+            return eval_measure_for_filters(m, tables, measures, relationships, filters, None);
+        }
+        let (t, ci) = resolve_col(tables, yr)?;
+        let rows = filtered_row_indices(t, tables, relationships, filters);
+        let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
+        Some(aggregate_values(&vals, *func))
+    };
+    let Some(val) = eval_y(0) else {
+        draw_empty_hint(painter, body, scale, "Asigna valor (Eje Y) y meta opcional (2o Eje Y)");
+        return;
+    };
+    let target = eval_y(1);
+    let status_col = match target {
+        Some(t) if val >= t => egui::Color32::from_rgb(22, 163, 74),
+        Some(_) => egui::Color32::from_rgb(220, 38, 38),
+        None => accent,
+    };
+    let bar = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + 4.0, body.max.y));
+    painter.rect_filled(bar, 2.0, status_col);
+    painter.text(
+        egui::pos2(body.center().x, body.center().y - 8.0 * scale),
+        egui::Align2::CENTER_CENTER,
+        format_visual_num(val),
+        egui::FontId::proportional((26.0 * scale).clamp(14.0, 34.0)),
+        status_col,
+    );
+    if let Some(t) = target {
+        let pct = if t.abs() > f64::EPSILON {
+            ((val - t) / t) * 100.0
+        } else {
+            0.0
+        };
+        let sign = if pct >= 0.0 { "+" } else { "" };
+        painter.text(
+            egui::pos2(body.center().x, body.center().y + 18.0 * scale),
+            egui::Align2::CENTER_CENTER,
+            format!("Meta: {} ({sign}{pct:.1}%)", format_visual_num(t)),
+            egui::FontId::proportional((11.0 * scale).clamp(9.0, 13.0)),
+            egui::Color32::from_gray(95),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_column_chart(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+    accent: egui::Color32,
+    normalized: bool,
+) {
+    let grouped = compute_legend_series(visual, tables, measures, relationships, filters);
+    let Some((leg_keys, rows)) = grouped else {
+        draw_column_chart(ui, painter, body, visual, scale, tables, measures, relationships, filters, accent);
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let area = draw_legend_strip(painter, body, &leg_keys, scale);
+    let label_h = 18.0;
+    let plot = egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, (area.max.y - label_h).max(area.min.y + 16.0)));
+    painter.line_segment([plot.left_bottom(), plot.right_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
+    let max_total = if normalized {
+        1.0
+    } else {
+        rows.iter()
+            .map(|(_, vs)| vs.iter().filter(|&&v| v > 0.0).sum::<f64>())
+            .fold(1.0_f64, f64::max)
+            .max(1.0)
+    };
+    let slot_w = plot.width() / rows.len() as f32;
+    let bar_w = (slot_w * 0.62).clamp(4.0, 56.0).min((slot_w - 2.0).max(2.0));
+    let mut tip_pending = Vec::new();
+    for (i, (lbl, vals)) in rows.iter().enumerate() {
+        let total = vals.iter().filter(|&&v| v > 0.0).sum::<f64>().max(1e-9);
+        let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
+        let mut y_cursor = plot.max.y;
+        let avail_h = (plot.height() - 10.0).max(4.0);
+        for (li, &val) in vals.iter().enumerate() {
+            if val <= 0.0 {
+                continue;
+            }
+            let frac = if normalized { val / total } else { val / max_total };
+            let bh = (frac as f32 * avail_h).max(1.5);
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(cx - bar_w * 0.5, y_cursor - bh),
+                egui::pos2(cx + bar_w * 0.5, y_cursor),
+            );
+            let pct = val / total * 100.0;
+            tip_pending.push((rect, lbl.clone(), format!("{} / {}: {} ({pct:.1}%)", lbl, leg_keys[li], format_visual_num(val)), PALETTE[li % PALETTE.len()]));
+            y_cursor -= bh;
+        }
+        painter.text(
+            egui::pos2(cx, area.max.y),
+            egui::Align2::CENTER_BOTTOM,
+            truncate(lbl, 9),
+            egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
+            egui::Color32::from_gray(100),
+        );
+    }
+    for (rect, lbl, tip, col) in tip_pending {
+        let dim = interact_item(ui, visual, rect, &lbl, tip, filters);
+        painter.rect_filled(rect, 1.0, maybe_dim(col, dim));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stacked_bar_chart(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+    accent: egui::Color32,
+) {
+    let grouped = compute_legend_series(visual, tables, measures, relationships, filters);
+    let Some((leg_keys, rows)) = grouped else {
+        draw_bar_chart(ui, painter, body, visual, scale, tables, measures, relationships, filters, accent);
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    let area = draw_legend_strip(painter, body, &leg_keys, scale);
+    let lbl_w = (area.width() * 0.25).clamp(42.0, 96.0);
+    let plot = egui::Rect::from_min_max(egui::pos2(area.min.x + lbl_w, area.min.y), area.max);
+    painter.line_segment([plot.left_top(), plot.left_bottom()], egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190)));
+    let max_total = rows
+        .iter()
+        .map(|(_, vs)| vs.iter().filter(|&&v| v > 0.0).sum::<f64>())
+        .fold(1.0_f64, f64::max)
+        .max(1.0);
+    let slot_h = plot.height() / rows.len() as f32;
+    let bar_h = (slot_h * 0.65).clamp(4.0, 32.0).min((slot_h - 2.0).max(2.0));
+    let avail_w = (plot.width() - 14.0).max(8.0);
+    let mut items = Vec::new();
+    for (i, (lbl, vals)) in rows.iter().enumerate() {
+        let cy = plot.min.y + (i as f32 + 0.5) * slot_h;
+        let mut x_cursor = plot.min.x;
+        for (li, &val) in vals.iter().enumerate() {
+            if val <= 0.0 {
+                continue;
+            }
+            let bw = ((val / max_total) as f32 * avail_w).max(1.5);
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x_cursor, cy - bar_h * 0.5),
+                egui::pos2(x_cursor + bw, cy + bar_h * 0.5),
+            );
+            items.push((rect, lbl.clone(), format!("{} / {}: {}", lbl, leg_keys[li], format_visual_num(val)), PALETTE[li % PALETTE.len()]));
+            x_cursor += bw;
+        }
+        painter.text(
+            egui::pos2(plot.min.x - 4.0, cy),
+            egui::Align2::RIGHT_CENTER,
+            truncate(lbl, 11),
+            egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
+            egui::Color32::from_gray(90),
+        );
+    }
+    for (rect, lbl, tip, col) in items {
+        let dim = interact_item(ui, visual, rect, &lbl, tip, filters);
+        painter.rect_filled(rect, 1.0, maybe_dim(col, dim));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_combo_chart(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+    accent: egui::Color32,
+) {
+    draw_column_chart(ui, painter, body, visual, scale, tables, measures, relationships, filters, accent);
+    let Some(line_data) = compute_series_for_y(visual, 1, tables, measures, relationships, filters) else {
+        return;
+    };
+    if line_data.len() < 2 {
+        return;
+    }
+    let label_h = 18.0;
+    let plot = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, (body.max.y - label_h).max(body.min.y + 16.0)));
+    let max_v = line_data.iter().map(|(_, v)| *v).fold(1.0_f64, f64::max).max(1.0);
+    let slot_w = plot.width() / line_data.len() as f32;
+    let line_col = egui::Color32::from_rgb(230, 108, 55);
+    let pts: Vec<egui::Pos2> = line_data
+        .iter()
+        .enumerate()
+        .map(|(i, (_, v))| {
+            let x = plot.min.x + (i as f32 + 0.5) * slot_w;
+            let y = plot.max.y - ((*v / max_v) as f32) * (plot.height() - 14.0).max(4.0);
+            egui::pos2(x, y)
+        })
+        .collect();
+    for w in pts.windows(2) {
+        painter.line_segment([w[0], w[1]], egui::Stroke::new(2.2_f32, line_col));
+    }
+    for p in pts {
+        painter.circle_filled(p, 3.5, line_col);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_funnel(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+    accent: egui::Color32,
+) {
+    let Some(mut data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para el embudo");
+        return;
+    };
+    if data.is_empty() {
+        return;
+    }
+    data.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+    let max_v = data[0].1.max(1e-9);
+    let slot_h = body.height() / data.len() as f32;
+    let bar_h = (slot_h * 0.72).clamp(6.0, 38.0);
+    let avail_w = (body.width() - 90.0).max(20.0);
+    let cx = body.center().x;
+    for (i, (lbl, val)) in data.iter().enumerate() {
+        let cy = body.min.y + (i as f32 + 0.5) * slot_h;
+        let pct = (*val / max_v * 100.0).clamp(0.0, 100.0);
+        let bw = ((*val / max_v) as f32 * avail_w).max(8.0);
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(cx - bw * 0.5, cy - bar_h * 0.5),
+            egui::pos2(cx + bw * 0.5, cy + bar_h * 0.5),
+        );
+        let dim = interact_item(
+            ui,
+            visual,
+            rect,
+            lbl,
+            format!("{lbl}: {} ({pct:.1}%)", format_visual_num(*val)),
+            filters,
+        );
+        let col = if i == 0 { accent } else { PALETTE[i % PALETTE.len()] };
+        painter.rect_filled(rect, 3.0, maybe_dim(col, dim));
+        painter.text(
+            egui::pos2(cx, cy),
+            egui::Align2::CENTER_CENTER,
+            format!("{} ({pct:.0}%)", truncate(lbl, 12)),
+            egui::FontId::proportional((9.5 * scale).clamp(8.0, 11.5)),
+            egui::Color32::WHITE,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_treemap(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+) {
+    let Some(mut data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para rectángulos");
+        return;
+    };
+    data.retain(|(_, v)| *v > 0.0);
+    if data.is_empty() {
+        return;
+    }
+    data.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+    let mut rects = Vec::new();
+    layout_treemap(body, &data, 0, &mut rects);
+    let total: f64 = data.iter().map(|(_, v)| *v).sum::<f64>().max(1e-9);
+    for (rect, lbl, val, idx) in rects {
+        let pct = val / total * 100.0;
+        let dim = interact_item(
+            ui,
+            visual,
+            rect,
+            &lbl,
+            format!("{lbl}: {} ({pct:.1}%)", format_visual_num(val)),
+            filters,
+        );
+        let fill = maybe_dim(PALETTE[idx % PALETTE.len()], dim);
+        painter.rect_filled(rect.shrink(1.0), 2.0, fill);
+        if rect.width() > 42.0 && rect.height() > 22.0 {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{}\n{}", truncate(&lbl, 12), format_visual_num(val)),
+                egui::FontId::proportional((9.5 * scale).clamp(8.0, 11.5)),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+}
+
+fn layout_treemap(
+    area: egui::Rect,
+    items: &[(String, f64)],
+    base_idx: usize,
+    out: &mut Vec<(egui::Rect, String, f64, usize)>,
+) {
+    if items.is_empty() || area.width() <= 2.0 || area.height() <= 2.0 {
+        return;
+    }
+    if items.len() == 1 {
+        out.push((area, items[0].0.clone(), items[0].1, base_idx));
+        return;
+    }
+    let total: f64 = items.iter().map(|(_, v)| *v).sum::<f64>().max(1e-9);
+    let mut acc = 0.0;
+    let mut split = 1;
+    for (i, (_, v)) in items.iter().enumerate() {
+        acc += *v;
+        if acc >= total * 0.5 || i + 2 >= items.len() {
+            split = (i + 1).min(items.len() - 1);
+            break;
+        }
+    }
+    let frac = (items[..split].iter().map(|(_, v)| *v).sum::<f64>() / total) as f32;
+    let (a, b) = if area.width() >= area.height() {
+        let mid_x = area.min.x + area.width() * frac;
+        (
+            egui::Rect::from_min_max(area.min, egui::pos2(mid_x, area.max.y)),
+            egui::Rect::from_min_max(egui::pos2(mid_x, area.min.y), area.max),
+        )
+    } else {
+        let mid_y = area.min.y + area.height() * frac;
+        (
+            egui::Rect::from_min_max(area.min, egui::pos2(area.max.x, mid_y)),
+            egui::Rect::from_min_max(egui::pos2(area.min.x, mid_y), area.max),
+        )
+    };
+    layout_treemap(a, &items[..split], base_idx, out);
+    layout_treemap(b, &items[split..], base_idx + split, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_waterfall(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    body: egui::Rect,
+    visual: &VisualContainer,
+    scale: f32,
+    tables: &[Table],
+    measures: &[Measure],
+    relationships: &[Relationship],
+    filters: &mut ActiveFilters,
+    accent: egui::Color32,
+) {
+    let Some(data) = compute_series(visual, tables, measures, relationships, filters) else {
+        draw_empty_hint(painter, body, scale, "Asigna Eje X y Eje Y para cascada");
+        return;
+    };
+    if data.is_empty() {
+        return;
+    }
+    let mut running = 0.0f64;
+    let mut min_y = 0.0f64;
+    let mut max_y = 0.0f64;
+    let mut spans = Vec::with_capacity(data.len());
+    for (lbl, delta) in &data {
+        let next = running + *delta;
+        min_y = min_y.min(running).min(next);
+        max_y = max_y.max(running).max(next);
+        spans.push((lbl.clone(), running, next, *delta));
+        running = next;
+    }
+    let range = (max_y - min_y).max(1.0);
+    let label_h = 18.0;
+    let plot = egui::Rect::from_min_max(body.min, egui::pos2(body.max.x, (body.max.y - label_h).max(body.min.y + 16.0)));
+    let map_y = |v: f64| plot.max.y - (((v - min_y) / range) as f32) * (plot.height() - 14.0).max(4.0);
+    let n_bars = spans.len() + 1;
+    let slot_w = plot.width() / n_bars as f32;
+    let bar_w = (slot_w * 0.62).clamp(4.0, 48.0);
+    for (i, (lbl, y0, y1, delta)) in spans.iter().enumerate() {
+        let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
+        let top = map_y(y0.max(*y1));
+        let bot = map_y(y0.min(*y1)).max(top + 2.0);
+        let rect = egui::Rect::from_min_max(egui::pos2(cx - bar_w * 0.5, top), egui::pos2(cx + bar_w * 0.5, bot));
+        let col = if *delta >= 0.0 {
+            egui::Color32::from_rgb(22, 163, 74)
+        } else {
+            egui::Color32::from_rgb(220, 38, 38)
+        };
+        let dim = interact_item(ui, visual, rect, lbl, format!("{lbl}: {}", format_visual_num(*delta)), filters);
+        painter.rect_filled(rect, 1.5, maybe_dim(col, dim));
+        painter.text(
+            egui::pos2(cx, body.max.y),
+            egui::Align2::CENTER_BOTTOM,
+            truncate(lbl, 7),
+            egui::FontId::proportional((9.0 * scale).clamp(7.5, 10.5)),
+            egui::Color32::from_gray(100),
+        );
+    }
+    let tx = plot.min.x + (spans.len() as f32 + 0.5) * slot_w;
+    let top = map_y(running.max(0.0));
+    let bot = map_y(running.min(0.0)).max(top + 2.0);
+    let t_rect = egui::Rect::from_min_max(egui::pos2(tx - bar_w * 0.5, top), egui::pos2(tx + bar_w * 0.5, bot));
+    painter.rect_filled(t_rect, 1.5, accent);
+    painter.text(
+        egui::pos2(tx, body.max.y),
+        egui::Align2::CENTER_BOTTOM,
+        "Total",
+        egui::FontId::proportional((9.0 * scale).clamp(7.5, 10.5)),
+        egui::Color32::from_gray(70),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Individual visual drawers
 // ---------------------------------------------------------------------------
@@ -540,12 +1207,12 @@ fn draw_card(
     let (val_text, sub_text) = if let Some((y_ref, func)) = visual.bindings.y_axis.first() {
         if let Some(m) = find_measure(measures, y_ref) {
             let res = eval_measure_for_filters(m, tables, measures, relationships, filters, None).unwrap_or(0.0);
-            (format_float(res), format!("📐 {}", m.name))
+            (format_visual_num(res), format!("[M] {}", m.name))
         } else if let Some((t, ci)) = resolve_col(tables, y_ref) {
             let rows = filtered_row_indices(t, tables, relationships, filters);
             let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
             let res = aggregate_values(&vals, *func);
-            (format_float(res), format!("{} ({})", func.label(), y_ref))
+            (format_visual_num(res), format!("{} ({})", func.label(), y_ref))
         } else {
             ("—".into(), y_ref.clone())
         }
@@ -588,7 +1255,7 @@ fn draw_multi_card(
                 if let Some((t, ci)) = resolve_col(tables, y_ref) {
                     let rows = filtered_row_indices(t, tables, relationships, filters);
                     let vals: Vec<&Value> = rows.iter().map(|&r| &t.columns[ci].values[r]).collect();
-                    (y_ref.clone(), format_float(aggregate_values(&vals, *func)))
+                    (y_ref.clone(), format_visual_num(aggregate_values(&vals, *func)))
                 } else {
                     (y_ref.clone(), "—".into())
                 }
@@ -623,7 +1290,9 @@ fn draw_multi_card(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_column_chart(
+    ui: &egui::Ui,
     painter: &egui::Painter,
     body: egui::Rect,
     visual: &VisualContainer,
@@ -631,7 +1300,7 @@ fn draw_column_chart(
     tables: &[Table],
     measures: &[Measure],
     relationships: &[Relationship],
-    filters: &ActiveFilters,
+    filters: &mut ActiveFilters,
     accent: egui::Color32,
 ) {
     if let Some((leg_keys, grouped)) = compute_legend_series(visual, tables, measures, relationships, filters) {
@@ -650,7 +1319,7 @@ fn draw_column_chart(
         let slot_w = plot.width() / grouped.len() as f32;
         let n_leg = leg_keys.len().max(1) as f32;
         let sub_w = ((slot_w * 0.78) / n_leg).clamp(3.0, 28.0);
-
+        let mut items = Vec::new();
         for (i, (lbl, vals)) in grouped.iter().enumerate() {
             let group_w = sub_w * n_leg;
             let start_x = plot.min.x + (i as f32 + 0.5) * slot_w - group_w * 0.5;
@@ -665,7 +1334,7 @@ fn draw_column_chart(
                     egui::pos2(x0, plot.max.y - bh),
                     egui::pos2((x0 + sub_w - 1.0).max(x0 + 2.0), plot.max.y),
                 );
-                painter.rect_filled(b_rect, 2.0, PALETTE[li % PALETTE.len()]);
+                items.push((b_rect, lbl.clone(), format!("{} / {}: {}", lbl, leg_keys[li], format_visual_num(val)), PALETTE[li % PALETTE.len()]));
             }
             let cx = plot.min.x + (i as f32 + 0.5) * slot_w;
             painter.text(
@@ -675,6 +1344,10 @@ fn draw_column_chart(
                 egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
                 egui::Color32::from_gray(100),
             );
+        }
+        for (rect, lbl, tip, col) in items {
+            let dim = interact_item(ui, visual, rect, &lbl, tip, filters);
+            painter.rect_filled(rect, 2.0, maybe_dim(col, dim));
         }
         return;
     }
@@ -704,13 +1377,14 @@ fn draw_column_chart(
             egui::pos2(cx - bar_w * 0.5, plot.max.y - bh),
             egui::pos2(cx + bar_w * 0.5, plot.max.y),
         );
-        painter.rect_filled(b_rect, 2.0, accent);
+        let dim = interact_item(ui, visual, b_rect, lbl, format!("{lbl}: {}", format_visual_num(*val)), filters);
+        painter.rect_filled(b_rect, 2.0, maybe_dim(accent, dim));
 
         if visual.format.show_labels {
             painter.text(
                 egui::pos2(cx, b_rect.min.y - 2.0),
                 egui::Align2::CENTER_BOTTOM,
-                format_float(*val),
+                format_visual_num(*val),
                 egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
                 egui::Color32::from_gray(90),
             );
@@ -725,7 +1399,9 @@ fn draw_column_chart(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_bar_chart(
+    ui: &egui::Ui,
     painter: &egui::Painter,
     body: egui::Rect,
     visual: &VisualContainer,
@@ -733,7 +1409,7 @@ fn draw_bar_chart(
     tables: &[Table],
     measures: &[Measure],
     relationships: &[Relationship],
-    filters: &ActiveFilters,
+    filters: &mut ActiveFilters,
     accent: egui::Color32,
 ) {
     if let Some((leg_keys, grouped)) = compute_legend_series(visual, tables, measures, relationships, filters) {
@@ -753,7 +1429,7 @@ fn draw_bar_chart(
         let n_leg = leg_keys.len().max(1) as f32;
         let sub_h = ((slot_h * 0.78) / n_leg).clamp(2.5, 22.0);
         let bar_area_w = (plot.width() - 42.0).max(8.0);
-
+        let mut items = Vec::new();
         for (i, (lbl, vals)) in grouped.iter().enumerate() {
             let group_h = sub_h * n_leg;
             let start_y = plot.min.y + (i as f32 + 0.5) * slot_h - group_h * 0.5;
@@ -768,7 +1444,7 @@ fn draw_bar_chart(
                     egui::pos2(plot.min.x, y0),
                     egui::pos2(plot.min.x + bw, (y0 + sub_h - 1.0).max(y0 + 2.0)),
                 );
-                painter.rect_filled(b_rect, 2.0, PALETTE[li % PALETTE.len()]);
+                items.push((b_rect, lbl.clone(), format!("{} / {}: {}", lbl, leg_keys[li], format_visual_num(val)), PALETTE[li % PALETTE.len()]));
             }
             let cy = plot.min.y + (i as f32 + 0.5) * slot_h;
             painter.text(
@@ -778,6 +1454,10 @@ fn draw_bar_chart(
                 egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
                 egui::Color32::from_gray(90),
             );
+        }
+        for (rect, lbl, tip, col) in items {
+            let dim = interact_item(ui, visual, rect, &lbl, tip, filters);
+            painter.rect_filled(rect, 2.0, maybe_dim(col, dim));
         }
         return;
     }
@@ -808,7 +1488,8 @@ fn draw_bar_chart(
             egui::pos2(plot.min.x, cy - bar_h * 0.5),
             egui::pos2(plot.min.x + bw, cy + bar_h * 0.5),
         );
-        painter.rect_filled(b_rect, 2.0, accent);
+        let dim = interact_item(ui, visual, b_rect, lbl, format!("{lbl}: {}", format_visual_num(*val)), filters);
+        painter.rect_filled(b_rect, 2.0, maybe_dim(accent, dim));
         painter.text(
             egui::pos2(plot.min.x - 4.0, cy),
             egui::Align2::RIGHT_CENTER,
@@ -820,7 +1501,7 @@ fn draw_bar_chart(
             painter.text(
                 egui::pos2(b_rect.max.x + 4.0, cy),
                 egui::Align2::LEFT_CENTER,
-                format_float(*val),
+                format_visual_num(*val),
                 egui::FontId::proportional((9.5 * scale).clamp(7.5, 11.0)),
                 egui::Color32::from_gray(90),
             );
@@ -1005,7 +1686,7 @@ fn draw_gauge(
     painter.text(
         center - egui::vec2(0.0, radius * 0.25),
         egui::Align2::CENTER_CENTER,
-        format_float(val),
+        format_visual_num(val),
         egui::FontId::proportional((18.0 * scale).clamp(11.0, 24.0)),
         egui::Color32::from_rgb(35, 39, 46),
     );
@@ -1153,7 +1834,7 @@ fn draw_table(
                         Some((&first_t.name, &[row_idx])),
                     )
                     .unwrap_or(0.0);
-                    format_float(v)
+                    format_visual_num(v)
                 } else if let Some((t, col_i)) = resolved[ci] {
                     if t.name == first_t.name {
                         t.columns[col_i].values[row_idx].display()
@@ -1457,7 +2138,7 @@ fn draw_map(
         painter.text(
             center + egui::vec2(0.0, -r - 2.0),
             egui::Align2::CENTER_BOTTOM,
-            format!("{} ({})", truncate(lbl, 12), format_float(*val)),
+            format!("{} ({})", truncate(lbl, 12), format_visual_num(*val)),
             egui::FontId::proportional((9.5 * scale).clamp(8.0, 11.5)),
             egui::Color32::from_rgb(20, 28, 38),
         );
@@ -1521,5 +2202,181 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0], ("Norte".to_string(), vec![10.0, 20.0]));
         assert_eq!(rows[1], ("Sur".to_string(), vec![30.0, 0.0]));
+    }
+
+    #[test]
+    fn computes_cross_table_plain_column_series() {
+        use crate::data::table::{Cardinality, Column};
+        use crate::data::value::DataType;
+
+        let categorias = Table::new(
+            "Categorias",
+            vec![
+                Column::new("Id", DataType::Integer, vec![Value::Int(1), Value::Int(2)]),
+                Column::new("Nombre", DataType::Text, vec![Value::text("Bebidas"), Value::text("Snacks")]),
+            ],
+        );
+        let ventas = Table::new(
+            "Ventas",
+            vec![
+                Column::new("CatId", DataType::Integer, vec![Value::Int(1), Value::Int(1), Value::Int(2)]),
+                Column::new("Monto", DataType::Decimal, vec![Value::Float(40.0), Value::Float(60.0), Value::Float(25.0)]),
+            ],
+        );
+        let rels = vec![Relationship {
+            from_table: "Ventas".into(),
+            from_col: "CatId".into(),
+            to_table: "Categorias".into(),
+            to_col: "Id".into(),
+            cardinality: Cardinality::ManyToOne,
+        }];
+        let v = VisualContainer {
+            id: "v2".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 250.0,
+            visual_type: "clusteredColumnChart".into(),
+            title: None,
+            fields: vec![],
+            bindings: crate::pbix::VisualBindings {
+                x_axis: Some("Categorias.Nombre".into()),
+                y_axis: vec![("Ventas.Monto".into(), AggFunc::Sum)],
+                ..Default::default()
+            },
+            format: Default::default(),
+        };
+        let series = compute_series(&v, &[categorias, ventas], &[], &rels, &HashMap::new()).unwrap();
+        assert_eq!(series, vec![("Bebidas".to_string(), 100.0), ("Snacks".to_string(), 25.0)]);
+    }
+
+    #[test]
+    fn formats_visual_numbers_cleanly() {
+        let def = VisualNumberFormat::DEFAULT;
+        assert_eq!(format_visual_num_with(1262979.0395000004, def), "1,262,979.04");
+        assert_eq!(format_visual_num_with(1000.0, def), "1,000");
+        assert_eq!(format_visual_num_with(0.0375, def), "0.04");
+        assert_eq!(format_visual_num_with(-42.5, def), "-42.5");
+        assert_eq!(format_visual_num_with(-0.001, def), "0");
+        assert_eq!(format_visual_num_with(0.0, def), "0");
+
+        let zero = VisualNumberFormat { decimals: 0, show_all: false };
+        assert_eq!(format_visual_num_with(1262979.0395000004, zero), "1,262,979");
+        assert_eq!(format_visual_num_with(-0.4, zero), "0");
+
+        let four = VisualNumberFormat { decimals: 4, show_all: false };
+        assert_eq!(format_visual_num_with(1262979.0395000004, four), "1,262,979.0395");
+        assert_eq!(format_visual_num_with(0.0375, four), "0.0375");
+
+        let all = VisualNumberFormat { decimals: 2, show_all: true };
+        assert_eq!(format_visual_num_with(1262979.0395000004, all), "1262979.0395000004");
+    }
+
+    #[test]
+    fn computes_multi_hop_dax_measure_series() {
+        use crate::data::table::{Cardinality, Column};
+        use crate::data::value::DataType;
+
+        let categorias = Table::new(
+            "Categorías",
+            vec![
+                Column::new(
+                    "idcategoria",
+                    DataType::Integer,
+                    vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+                ),
+                Column::new(
+                    "nombrecategoria",
+                    DataType::Text,
+                    vec![Value::text("Frutas"), Value::text("Dulces"), Value::text("Vacia")],
+                ),
+            ],
+        );
+        let productos = Table::new(
+            "Productos",
+            vec![
+                Column::new(
+                    "IdProducto",
+                    DataType::Integer,
+                    vec![Value::Int(10), Value::Int(20), Value::Int(30)],
+                ),
+                Column::new(
+                    "IdCategoría",
+                    DataType::Integer,
+                    vec![Value::Int(1), Value::Int(1), Value::Int(2)],
+                ),
+            ],
+        );
+        let detalles = Table::new(
+            "Detalles de pedidos",
+            vec![
+                Column::new(
+                    "IdProducto",
+                    DataType::Integer,
+                    vec![Value::Int(10), Value::Int(20), Value::Int(30)],
+                ),
+                Column::new(
+                    "PrecioUnidad",
+                    DataType::Decimal,
+                    vec![Value::Float(10.0), Value::Float(25.0), Value::Float(50.0)],
+                ),
+                Column::new(
+                    "Cantidad",
+                    DataType::Integer,
+                    vec![Value::Int(2), Value::Int(4), Value::Int(1)],
+                ),
+                Column::new(
+                    "Descuento",
+                    DataType::Decimal,
+                    vec![Value::Float(0.0), Value::Float(0.2), Value::Float(0.1)],
+                ),
+            ],
+        );
+        let rels = vec![
+            Relationship {
+                from_table: "Detalles de pedidos".into(),
+                from_col: "IdProducto".into(),
+                to_table: "Productos".into(),
+                to_col: "IdProducto".into(),
+                cardinality: Cardinality::ManyToOne,
+            },
+            Relationship {
+                from_table: "Productos".into(),
+                from_col: "IdCategoría".into(),
+                to_table: "Categorías".into(),
+                to_col: "idcategoria".into(),
+                cardinality: Cardinality::ManyToOne,
+            },
+        ];
+        let measures = vec![Measure {
+            table: "Detalles de pedidos".into(),
+            name: "Total Ventas".into(),
+            expression: "SUMX('Detalles de pedidos', 'Detalles de pedidos'[PrecioUnidad] * 'Detalles de pedidos'[Cantidad] * (1 - 'Detalles de pedidos'[Descuento]))".into(),
+        }];
+        let v = VisualContainer {
+            id: "v3".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 250.0,
+            visual_type: "clusteredColumnChart".into(),
+            title: None,
+            fields: vec![],
+            bindings: crate::pbix::VisualBindings {
+                x_axis: Some("Categorías.nombrecategoria".into()),
+                y_axis: vec![("Detalles de pedidos.Total Ventas".into(), AggFunc::Sum)],
+                ..Default::default()
+            },
+            format: Default::default(),
+        };
+        let series = compute_series(&v, &[categorias, productos, detalles], &measures, &rels, &HashMap::new()).unwrap();
+        assert_eq!(
+            series,
+            vec![
+                ("Dulces".to_string(), 45.0),
+                ("Frutas".to_string(), 100.0),
+                ("Vacia".to_string(), 0.0),
+            ]
+        );
     }
 }

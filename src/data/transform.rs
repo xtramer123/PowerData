@@ -4,7 +4,7 @@ use super::expr;
 use super::table::{unique_name, Column, Table};
 use super::value::{infer_type, native_type, DataType, HashKey, Value};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterOp {
@@ -66,10 +66,19 @@ pub enum TextOp {
     Upper,
     Lower,
     Capitalize,
+    Clean,
+    Length,
 }
 
 impl TextOp {
-    pub const ALL: [TextOp; 4] = [TextOp::Lower, TextOp::Upper, TextOp::Capitalize, TextOp::Trim];
+    pub const ALL: [TextOp; 6] = [
+        TextOp::Lower,
+        TextOp::Upper,
+        TextOp::Capitalize,
+        TextOp::Trim,
+        TextOp::Clean,
+        TextOp::Length,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -77,6 +86,8 @@ impl TextOp {
             TextOp::Upper => "MAYÚSCULAS",
             TextOp::Lower => "minúsculas",
             TextOp::Capitalize => "Poner En Mayúsculas Cada Palabra",
+            TextOp::Clean => "Limpiar (caracteres de control)",
+            TextOp::Length => "Longitud de texto",
         }
     }
 }
@@ -141,12 +152,40 @@ pub enum Step {
     RemoveErrors(Vec<String>),
     KeepTopRows(usize),
     RemoveTopRows(usize),
+    KeepBottomRows(usize),
+    RemoveBottomRows(usize),
+    ReverseRows,
     ReplaceValues { column: String, find: String, replace: String },
     TextTransform { column: String, op: TextOp },
     SplitColumn { column: String, delimiter: String },
+    MergeColumns { columns: Vec<String>, separator: String, new_name: String },
     FillDown(String),
+    FillUp(String),
     AddIndexColumn { name: String, start: i64 },
     AddCustomColumn { name: String, expression: String },
+    ConditionalColumn {
+        name: String,
+        source_col: String,
+        op: FilterOp,
+        compare_value: String,
+        then_value: String,
+        else_value: String,
+    },
+    UnpivotColumns {
+        columns: Vec<String>,
+        attribute_name: String,
+        value_name: String,
+    },
+    UnpivotOtherColumns {
+        keep_columns: Vec<String>,
+        attribute_name: String,
+        value_name: String,
+    },
+    PivotColumn {
+        names_column: String,
+        values_column: String,
+        agg: AggOp,
+    },
     GroupBy { keys: Vec<String>, aggregations: Vec<Aggregation> },
 }
 
@@ -172,17 +211,28 @@ impl Step {
             Step::RemoveErrors(_) => "Errores quitados".into(),
             Step::KeepTopRows(_) => "Filas superiores mantenidas".into(),
             Step::RemoveTopRows(_) => "Filas superiores quitadas".into(),
+            Step::KeepBottomRows(_) => "Últimas filas mantenidas".into(),
+            Step::RemoveBottomRows(_) => "Últimas filas quitadas".into(),
+            Step::ReverseRows => "Filas invertidas".into(),
             Step::ReplaceValues { .. } => "Valor reemplazado".into(),
             Step::TextTransform { op, .. } => match op {
                 TextOp::Trim => "Texto recortado".into(),
                 TextOp::Upper => "Texto en mayúsculas".into(),
                 TextOp::Lower => "Texto en minúsculas".into(),
                 TextOp::Capitalize => "Cada palabra en mayúscula".into(),
+                TextOp::Clean => "Texto limpiado".into(),
+                TextOp::Length => "Longitud calculada".into(),
             },
             Step::SplitColumn { .. } => "Dividir columna por delimitador".into(),
+            Step::MergeColumns { .. } => "Columnas combinadas".into(),
             Step::FillDown(_) => "Rellenado hacia abajo".into(),
+            Step::FillUp(_) => "Rellenado hacia arriba".into(),
             Step::AddIndexColumn { .. } => "Índice agregado".into(),
             Step::AddCustomColumn { name, .. } => format!("Personalizada agregada ({name})"),
+            Step::ConditionalColumn { name, .. } => format!("Columna condicional ({name})"),
+            Step::UnpivotColumns { .. } => "Columnas anuladas (Unpivot)".into(),
+            Step::UnpivotOtherColumns { .. } => "Otras columnas anuladas (Unpivot)".into(),
+            Step::PivotColumn { .. } => "Columna dinámica (Pivot)".into(),
             Step::GroupBy { .. } => "Filas agrupadas".into(),
         }
     }
@@ -237,6 +287,9 @@ impl Step {
             Step::RemoveErrors(c) => format!("= Table.RemoveRowsWithErrors({p}, {{{}}})", quote_list(c)),
             Step::KeepTopRows(n) => format!("= Table.FirstN({p}, {n})"),
             Step::RemoveTopRows(n) => format!("= Table.Skip({p}, {n})"),
+            Step::KeepBottomRows(n) => format!("= Table.LastN({p}, {n})"),
+            Step::RemoveBottomRows(n) => format!("= Table.RemoveLastN({p}, {n})"),
+            Step::ReverseRows => format!("= Table.ReverseRows({p})"),
             Step::ReplaceValues { column, find, replace } => format!(
                 "= Table.ReplaceValue({p}, \"{find}\", \"{replace}\", Replacer.ReplaceText, {{\"{column}\"}})"
             ),
@@ -246,19 +299,41 @@ impl Step {
                     TextOp::Upper => "Text.Upper",
                     TextOp::Lower => "Text.Lower",
                     TextOp::Capitalize => "Text.Proper",
+                    TextOp::Clean => "Text.Clean",
+                    TextOp::Length => "Text.Length",
                 };
-                format!("= Table.TransformColumns({p}, {{{{\"{column}\", {f}, type text}}}})")
+                format!("= Table.TransformColumns({p}, {{{{\"{column}\", {f}}}}})")
             }
             Step::SplitColumn { column, delimiter } => format!(
                 "= Table.SplitColumn({p}, \"{column}\", Splitter.SplitTextByDelimiter(\"{delimiter}\"))"
             ),
+            Step::MergeColumns { columns, separator, new_name } => format!(
+                "= Table.CombineColumns({p}, {{{}}}, Combiner.CombineTextByDelimiter(\"{separator}\"), \"{new_name}\")",
+                quote_list(columns)
+            ),
             Step::FillDown(c) => format!("= Table.FillDown({p}, {{\"{c}\"}})"),
+            Step::FillUp(c) => format!("= Table.FillUp({p}, {{\"{c}\"}})"),
             Step::AddIndexColumn { name, start } => {
                 format!("= Table.AddIndexColumn({p}, \"{name}\", {start}, 1, Int64.Type)")
             }
             Step::AddCustomColumn { name, expression } => {
                 format!("= Table.AddColumn({p}, \"{name}\", each {expression})")
             }
+            Step::ConditionalColumn { name, source_col, op, compare_value, then_value, else_value } => format!(
+                "= Table.AddColumn({p}, \"{name}\", each if [{source_col}] {op:?} \"{compare_value}\" then \"{then_value}\" else \"{else_value}\")"
+            ),
+            Step::UnpivotColumns { columns, attribute_name, value_name } => format!(
+                "= Table.Unpivot({p}, {{{}}}, \"{attribute_name}\", \"{value_name}\")",
+                quote_list(columns)
+            ),
+            Step::UnpivotOtherColumns { keep_columns, attribute_name, value_name } => format!(
+                "= Table.UnpivotOtherColumns({p}, {{{}}}, \"{attribute_name}\", \"{value_name}\")",
+                quote_list(keep_columns)
+            ),
+            Step::PivotColumn { names_column, values_column, agg } => format!(
+                "= Table.Pivot({p}, List.Distinct({p}[{names_column}]), \"{names_column}\", \"{values_column}\", {:?})",
+                agg
+            ),
             Step::GroupBy { keys, aggregations } => {
                 let aggs: Vec<String> = aggregations
                     .iter()
@@ -380,6 +455,20 @@ impl Step {
                 let idx: Vec<usize> = (*n.min(&t.row_count())..t.row_count()).collect();
                 Ok(t.take_rows(&idx))
             }
+            Step::KeepBottomRows(n) => {
+                let start = t.row_count().saturating_sub(*n);
+                let idx: Vec<usize> = (start..t.row_count()).collect();
+                Ok(t.take_rows(&idx))
+            }
+            Step::RemoveBottomRows(n) => {
+                let end = t.row_count().saturating_sub(*n);
+                let idx: Vec<usize> = (0..end).collect();
+                Ok(t.take_rows(&idx))
+            }
+            Step::ReverseRows => {
+                let idx: Vec<usize> = (0..t.row_count()).rev().collect();
+                Ok(t.take_rows(&idx))
+            }
             Step::ReplaceValues { column, find, replace } => {
                 let i = t.require_column(column)?;
                 let mut out = t.clone();
@@ -405,6 +494,15 @@ impl Step {
             Step::TextTransform { column, op } => {
                 let i = t.require_column(column)?;
                 let mut out = t.clone();
+                if *op == TextOp::Length {
+                    for v in out.columns[i].values.iter_mut() {
+                        if !v.is_null() {
+                            *v = Value::Int(v.as_text().chars().count() as i64);
+                        }
+                    }
+                    out.columns[i].dtype = DataType::Integer;
+                    return Ok(out);
+                }
                 for v in out.columns[i].values.iter_mut() {
                     if let Value::Text(s) = v {
                         let n = match op {
@@ -412,6 +510,8 @@ impl Step {
                             TextOp::Upper => s.to_uppercase(),
                             TextOp::Lower => s.to_lowercase(),
                             TextOp::Capitalize => capitalize_words(s),
+                            TextOp::Clean => s.chars().filter(|c| !c.is_control()).collect(),
+                            TextOp::Length => unreachable!(),
                         };
                         *v = Value::text(n);
                     }
@@ -419,6 +519,35 @@ impl Step {
                 Ok(out)
             }
             Step::SplitColumn { column, delimiter } => split_column(t, column, delimiter),
+            Step::MergeColumns { columns, separator, new_name } => {
+                if columns.is_empty() {
+                    return Err("Selecciona al menos una columna para combinar.".into());
+                }
+                let indices: Vec<usize> = columns
+                    .iter()
+                    .map(|c| t.require_column(c))
+                    .collect::<Result<_, _>>()?;
+                let values: Vec<Value> = (0..t.row_count())
+                    .map(|r| {
+                        let joined = indices
+                            .iter()
+                            .map(|&ci| t.columns[ci].values[r].as_text())
+                            .collect::<Vec<_>>()
+                            .join(separator);
+                        Value::text(joined)
+                    })
+                    .collect();
+                let mut out_cols: Vec<Column> = t
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !indices.contains(i))
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                let final_name = unique_name(new_name, |n| out_cols.iter().any(|c| c.name == n));
+                out_cols.push(Column::new(final_name, DataType::Text, values));
+                Ok(Table::new(t.name.clone(), out_cols))
+            }
             Step::FillDown(column) => {
                 let i = t.require_column(column)?;
                 let mut out = t.clone();
@@ -432,6 +561,19 @@ impl Step {
                 }
                 Ok(out)
             }
+            Step::FillUp(column) => {
+                let i = t.require_column(column)?;
+                let mut out = t.clone();
+                let mut next = Value::Null;
+                for v in out.columns[i].values.iter_mut().rev() {
+                    if v.is_null() {
+                        *v = next.clone();
+                    } else {
+                        next = v.clone();
+                    }
+                }
+                Ok(out)
+            }
             Step::AddIndexColumn { name, start } => {
                 let mut out = t.clone();
                 let values = (0..t.row_count()).map(|i| Value::Int(start + i as i64)).collect();
@@ -439,6 +581,47 @@ impl Step {
                 Ok(out)
             }
             Step::AddCustomColumn { name, expression } => add_custom_column(t, name, expression),
+            Step::ConditionalColumn { name, source_col, op, compare_value, then_value, else_value } => {
+                let ci = t.require_column(source_col)?;
+                let mask = filter_mask(&t.columns[ci], *op, compare_value)?;
+                let values: Vec<Value> = mask
+                    .into_iter()
+                    .map(|m| Value::from_raw(if m { then_value } else { else_value }))
+                    .collect();
+                let dtype = infer_type(values.iter());
+                let mut out = t.clone();
+                out.columns.push(Column::new(t.unique_name(name), dtype, values));
+                Ok(out)
+            }
+            Step::UnpivotColumns { columns, attribute_name, value_name } => {
+                if columns.is_empty() {
+                    return Err("Selecciona al menos una columna para anular dinamización.".into());
+                }
+                let unpivot_idx: Vec<usize> = columns
+                    .iter()
+                    .map(|c| t.require_column(c))
+                    .collect::<Result<_, _>>()?;
+                let keep_idx: Vec<usize> = (0..t.column_count())
+                    .filter(|i| !unpivot_idx.contains(i))
+                    .collect();
+                Ok(unpivot_by_indices(t, &keep_idx, &unpivot_idx, attribute_name, value_name))
+            }
+            Step::UnpivotOtherColumns { keep_columns, attribute_name, value_name } => {
+                let keep_idx: Vec<usize> = keep_columns
+                    .iter()
+                    .map(|c| t.require_column(c))
+                    .collect::<Result<_, _>>()?;
+                let unpivot_idx: Vec<usize> = (0..t.column_count())
+                    .filter(|i| !keep_idx.contains(i))
+                    .collect();
+                if unpivot_idx.is_empty() {
+                    return Err("No hay columnas restantes para anular dinamización.".into());
+                }
+                Ok(unpivot_by_indices(t, &keep_idx, &unpivot_idx, attribute_name, value_name))
+            }
+            Step::PivotColumn { names_column, values_column, agg } => {
+                pivot_column(t, names_column, values_column, *agg)
+            }
             Step::GroupBy { keys, aggregations } => group_by(t, keys, aggregations),
         }
     }
@@ -473,14 +656,22 @@ fn demote_headers(t: &Table) -> Table {
     Table::new(t.name.clone(), columns)
 }
 
-fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Table, String> {
-    let col = &t.columns[t.require_column(column)?];
+fn filter_mask(col: &Column, op: FilterOp, value: &str) -> Result<Vec<bool>, String> {
     let textual = matches!(col.dtype, DataType::Text | DataType::Any);
     let target = if textual {
         Value::text(value)
     } else {
         match Value::text(value).convert(col.dtype) {
-            Value::Error(_) if op.needs_value() && !matches!(op, FilterOp::Contains | FilterOp::NotContains | FilterOp::BeginsWith | FilterOp::EndsWith) => {
+            Value::Error(_)
+                if op.needs_value()
+                    && !matches!(
+                        op,
+                        FilterOp::Contains
+                            | FilterOp::NotContains
+                            | FilterOp::BeginsWith
+                            | FilterOp::EndsWith
+                    ) =>
+            {
                 return Err(format!(
                     "El valor \"{value}\" no es válido para una columna de tipo {}.",
                     col.dtype.label()
@@ -490,8 +681,10 @@ fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Tab
         }
     };
     let needle = value.to_lowercase();
-    let keep = |v: &Value| -> bool {
-        match op {
+    Ok(col
+        .values
+        .iter()
+        .map(|v| match op {
             FilterOp::IsNull => v.is_null(),
             FilterOp::IsNotNull => !v.is_null(),
             FilterOp::Equals | FilterOp::NotEquals => {
@@ -504,7 +697,10 @@ fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Tab
                 };
                 eq == (op == FilterOp::Equals)
             }
-            FilterOp::Contains | FilterOp::NotContains | FilterOp::BeginsWith | FilterOp::EndsWith => {
+            FilterOp::Contains
+            | FilterOp::NotContains
+            | FilterOp::BeginsWith
+            | FilterOp::EndsWith => {
                 if v.is_null() {
                     return op == FilterOp::NotContains;
                 }
@@ -516,7 +712,10 @@ fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Tab
                     _ => s.ends_with(&needle),
                 }
             }
-            FilterOp::GreaterThan | FilterOp::GreaterOrEqual | FilterOp::LessThan | FilterOp::LessOrEqual => {
+            FilterOp::GreaterThan
+            | FilterOp::GreaterOrEqual
+            | FilterOp::LessThan
+            | FilterOp::LessOrEqual => {
                 if v.is_null() || v.is_error() {
                     return false;
                 }
@@ -531,10 +730,217 @@ fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Tab
                     _ => ord != Ordering::Greater,
                 }
             }
-        }
-    };
-    let idx: Vec<usize> = (0..t.row_count()).filter(|&r| keep(&col.values[r])).collect();
+        })
+        .collect())
+}
+
+fn filter_rows(t: &Table, column: &str, op: FilterOp, value: &str) -> Result<Table, String> {
+    let col = &t.columns[t.require_column(column)?];
+    let mask = filter_mask(col, op, value)?;
+    let idx: Vec<usize> = mask
+        .into_iter()
+        .enumerate()
+        .filter_map(|(r, keep)| keep.then_some(r))
+        .collect();
     Ok(t.take_rows(&idx))
+}
+
+fn unpivot_by_indices(
+    t: &Table,
+    keep_idx: &[usize],
+    unpivot_idx: &[usize],
+    attribute_name: &str,
+    value_name: &str,
+) -> Table {
+    let mut out_cols: Vec<Column> = keep_idx
+        .iter()
+        .map(|&ci| Column::new(t.columns[ci].name.clone(), t.columns[ci].dtype, Vec::new()))
+        .collect();
+    let attr_final = unique_name(attribute_name, |n| out_cols.iter().any(|c| c.name == n));
+    out_cols.push(Column::new(attr_final, DataType::Text, Vec::new()));
+    let val_final = unique_name(value_name, |n| out_cols.iter().any(|c| c.name == n));
+    out_cols.push(Column::new(val_final, DataType::Any, Vec::new()));
+
+    let attr_pos = keep_idx.len();
+    let val_pos = attr_pos + 1;
+
+    for r in 0..t.row_count() {
+        for &ui in unpivot_idx {
+            let v = &t.columns[ui].values[r];
+            if v.is_null() {
+                continue;
+            }
+            for (pos, &ki) in keep_idx.iter().enumerate() {
+                out_cols[pos].values.push(t.columns[ki].values[r].clone());
+            }
+            out_cols[attr_pos].values.push(Value::text(&t.columns[ui].name));
+            out_cols[val_pos].values.push(v.clone());
+        }
+    }
+    out_cols[val_pos].dtype = infer_type(out_cols[val_pos].values.iter());
+    Table::new(t.name.clone(), out_cols)
+}
+
+fn pivot_column(
+    t: &Table,
+    names_column: &str,
+    values_column: &str,
+    agg: AggOp,
+) -> Result<Table, String> {
+    let name_ci = t.require_column(names_column)?;
+    let val_ci = t.require_column(values_column)?;
+    let key_idx: Vec<usize> = (0..t.column_count())
+        .filter(|&i| i != name_ci && i != val_ci)
+        .collect();
+
+    let mut pivot_names: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<Vec<String>, HashMap<String, Vec<&Value>>> = BTreeMap::new();
+    let mut row_keys: BTreeMap<Vec<String>, Vec<Value>> = BTreeMap::new();
+
+    for r in 0..t.row_count() {
+        let rk_vals: Vec<Value> = key_idx.iter().map(|&ki| t.columns[ki].values[r].clone()).collect();
+        let rk_str: Vec<String> = rk_vals.iter().map(Value::display).collect();
+        let p_name = t.columns[name_ci].values[r].display();
+        if !pivot_names.contains(&p_name) {
+            pivot_names.push(p_name.clone());
+        }
+        row_keys.entry(rk_str.clone()).or_insert(rk_vals);
+        groups
+            .entry(rk_str)
+            .or_default()
+            .entry(p_name)
+            .or_default()
+            .push(&t.columns[val_ci].values[r]);
+    }
+
+    let mut out_cols: Vec<Column> = key_idx
+        .iter()
+        .map(|&ki| Column::new(t.columns[ki].name.clone(), t.columns[ki].dtype, Vec::new()))
+        .collect();
+    for pname in &pivot_names {
+        let cname = unique_name(pname, |n| out_cols.iter().any(|c| c.name == n));
+        out_cols.push(Column::new(cname, DataType::Any, Vec::new()));
+    }
+
+    for (rk_str, by_name) in &groups {
+        let rk_vals = &row_keys[rk_str];
+        for (pos, v) in rk_vals.iter().enumerate() {
+            out_cols[pos].values.push(v.clone());
+        }
+        for (pi, pname) in pivot_names.iter().enumerate() {
+            let cell = match by_name.get(pname) {
+                None => Value::Null,
+                Some(vals) => match agg {
+                    AggOp::CountRows => Value::Int(vals.len() as i64),
+                    AggOp::CountDistinct => {
+                        let s: HashSet<HashKey> = vals
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .map(|v| HashKey((*v).clone()))
+                            .collect();
+                        Value::Int(s.len() as i64)
+                    }
+                    AggOp::Sum | AggOp::Average => {
+                        let nums: Vec<f64> = vals.iter().filter_map(|v| v.as_f64()).collect();
+                        if nums.is_empty() {
+                            Value::Null
+                        } else {
+                            let s: f64 = nums.iter().sum();
+                            Value::Float(if agg == AggOp::Sum { s } else { s / nums.len() as f64 })
+                        }
+                    }
+                    AggOp::Min => vals
+                        .iter()
+                        .filter(|v| !v.is_null())
+                        .min_by(|a, b| a.compare(b))
+                        .map(|v| (*v).clone())
+                        .unwrap_or(Value::Null),
+                    AggOp::Max => vals
+                        .iter()
+                        .filter(|v| !v.is_null())
+                        .max_by(|a, b| a.compare(b))
+                        .map(|v| (*v).clone())
+                        .unwrap_or(Value::Null),
+                },
+            };
+            out_cols[key_idx.len() + pi].values.push(cell);
+        }
+    }
+    for col in out_cols.iter_mut().skip(key_idx.len()) {
+        col.dtype = infer_type(col.values.iter());
+    }
+    Ok(Table::new(t.name.clone(), out_cols))
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnProfile {
+    pub total: usize,
+    pub valid: usize,
+    pub empty: usize,
+    pub errors: usize,
+    pub distinct: usize,
+    pub unique: usize,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub mean: Option<f64>,
+}
+
+/// Computes Power Query-style column quality and distribution statistics.
+pub fn profile_column(
+    table: &Table,
+    col_name: &str,
+    max_rows: Option<usize>,
+) -> Option<ColumnProfile> {
+    let ci = table.column_index(col_name)?;
+    let col = &table.columns[ci];
+    let limit = max_rows.map_or(col.values.len(), |m| m.min(col.values.len()));
+    let slice = &col.values[..limit];
+
+    let mut valid = 0usize;
+    let mut empty = 0usize;
+    let mut errors = 0usize;
+    let mut counts: HashMap<HashKey, usize> = HashMap::new();
+    let mut min_v: Option<&Value> = None;
+    let mut max_v: Option<&Value> = None;
+    let mut num_sum = 0.0f64;
+    let mut num_count = 0usize;
+
+    for v in slice {
+        if v.is_error() {
+            errors += 1;
+        } else if v.is_blank() {
+            empty += 1;
+        } else {
+            valid += 1;
+            *counts.entry(HashKey(v.clone())).or_insert(0) += 1;
+            if min_v.is_none_or(|m| v.compare(m) == Ordering::Less) {
+                min_v = Some(v);
+            }
+            if max_v.is_none_or(|m| v.compare(m) == Ordering::Greater) {
+                max_v = Some(v);
+            }
+            if let Some(n) = v.as_f64() {
+                num_sum += n;
+                num_count += 1;
+            }
+        }
+    }
+
+    let distinct = counts.len();
+    let unique = counts.values().filter(|&&c| c == 1).count();
+    let mean = (num_count > 0 && col.dtype.is_numeric()).then_some(num_sum / num_count as f64);
+
+    Some(ColumnProfile {
+        total: slice.len(),
+        valid,
+        empty,
+        errors,
+        distinct,
+        unique,
+        min: min_v.map(Value::display),
+        max: max_v.map(Value::display),
+        mean,
+    })
 }
 
 fn capitalize_words(s: &str) -> String {
@@ -996,5 +1402,95 @@ mod tests {
         let appended = append_tables(&left, &right, "Unida");
         assert_eq!(appended.row_count(), 3);
         assert_eq!(appended.column_names(), vec!["Prod", "Qty", "Cat"]);
+    }
+
+    #[test]
+    fn extended_power_query_transforms_and_profiling() {
+        let base = Table::new(
+            "Datos",
+            vec![
+                Column::new("Cat", DataType::Text, vec![Value::text("A"), Value::text("B"), Value::text("C")]),
+                Column::new("Ene", DataType::Integer, vec![Value::Int(10), Value::Int(20), Value::Int(30)]),
+                Column::new("Feb", DataType::Integer, vec![Value::Int(15), Value::Int(25), Value::Int(35)]),
+            ],
+        );
+
+        // Unpivot & UnpivotOtherColumns & Pivot
+        let unp = Step::UnpivotColumns {
+            columns: vec!["Ene".into(), "Feb".into()],
+            attribute_name: "Mes".into(),
+            value_name: "Monto".into(),
+        }
+        .apply(&base)
+        .unwrap();
+        assert_eq!(unp.row_count(), 6);
+        assert_eq!(unp.column_names(), vec!["Cat", "Mes", "Monto"]);
+
+        let unp_other = Step::UnpivotOtherColumns {
+            keep_columns: vec!["Cat".into()],
+            attribute_name: "Mes".into(),
+            value_name: "Monto".into(),
+        }
+        .apply(&base)
+        .unwrap();
+        assert_eq!(unp_other.row_count(), 6);
+
+        let piv = Step::PivotColumn {
+            names_column: "Mes".into(),
+            values_column: "Monto".into(),
+            agg: AggOp::Sum,
+        }
+        .apply(&unp)
+        .unwrap();
+        assert_eq!(piv.row_count(), 3);
+        assert_eq!(piv.column_names(), vec!["Cat", "Ene", "Feb"]);
+
+        // FillUp, KeepBottomRows, RemoveBottomRows, ReverseRows
+        let with_nulls = Table::new(
+            "F",
+            vec![Column::new("X", DataType::Text, vec![Value::Null, Value::text("ok\u{0007}"), Value::Null])],
+        );
+        let filled = Step::FillUp("X".into()).apply(&with_nulls).unwrap();
+        assert_eq!(filled.columns[0].values[0], Value::text("ok\u{0007}"));
+        let cleaned = Step::TextTransform { column: "X".into(), op: TextOp::Clean }.apply(&filled).unwrap();
+        assert_eq!(cleaned.columns[0].values[0], Value::text("ok"));
+        let lens = Step::TextTransform { column: "X".into(), op: TextOp::Length }.apply(&cleaned).unwrap();
+        assert_eq!(lens.columns[0].values[0], Value::Int(2));
+
+        assert_eq!(Step::KeepBottomRows(1).apply(&base).unwrap().row_count(), 1);
+        assert_eq!(Step::RemoveBottomRows(1).apply(&base).unwrap().row_count(), 2);
+        let rev = Step::ReverseRows.apply(&base).unwrap();
+        assert_eq!(rev.columns[0].values[0], Value::text("C"));
+
+        // MergeColumns & ConditionalColumn
+        let merged = Step::MergeColumns {
+            columns: vec!["Cat".into(), "Ene".into()],
+            separator: "-".into(),
+            new_name: "Key".into(),
+        }
+        .apply(&base)
+        .unwrap();
+        assert_eq!(merged.columns.last().unwrap().values[0], Value::text("A-10"));
+
+        let cond = Step::ConditionalColumn {
+            name: "Alta".into(),
+            source_col: "Ene".into(),
+            op: FilterOp::GreaterThan,
+            compare_value: "15".into(),
+            then_value: "Si".into(),
+            else_value: "No".into(),
+        }
+        .apply(&base)
+        .unwrap();
+        assert_eq!(cond.columns.last().unwrap().values[0], Value::text("No"));
+        assert_eq!(cond.columns.last().unwrap().values[2], Value::text("Si"));
+
+        // Data profiling
+        let prof = profile_column(&base, "Ene", None).unwrap();
+        assert_eq!(prof.total, 3);
+        assert_eq!(prof.valid, 3);
+        assert_eq!(prof.empty, 0);
+        assert_eq!(prof.distinct, 3);
+        assert_eq!(prof.mean, Some(20.0));
     }
 }

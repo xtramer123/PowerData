@@ -180,6 +180,152 @@ pub fn unique_name(base: &str, exists: impl Fn(&str) -> bool) -> String {
     }
 }
 
+fn normalize_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(char::to_lowercase) {
+        match ch {
+            ' ' | '_' | '-' => continue,
+            'á' | 'à' | 'ä' | 'â' => out.push('a'),
+            'é' | 'è' | 'ë' | 'ê' => out.push('e'),
+            'í' | 'ì' | 'ï' | 'î' => out.push('i'),
+            'ó' | 'ò' | 'ö' | 'ô' => out.push('o'),
+            'ú' | 'ù' | 'ü' | 'û' => out.push('u'),
+            'ñ' => out.push('n'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn is_id_like(norm: &str) -> bool {
+    norm.starts_with("id")
+        || norm.ends_with("id")
+        || norm.starts_with("cod")
+        || norm.contains("key")
+        || norm.contains("clave")
+}
+
+fn compatible_key_types(a: DataType, b: DataType) -> bool {
+    matches!(
+        (a, b),
+        (DataType::Integer, DataType::Integer)
+            | (DataType::Text, DataType::Text)
+            | (DataType::Any, _)
+            | (_, DataType::Any)
+    )
+}
+
+/// Automatically detects candidate relationships between loaded tables based on
+/// accent/case-insensitive column names, uniqueness on at least one side, and >=50% value overlap.
+pub fn auto_detect_relationships(tables: &[Table], existing: &[Relationship]) -> Vec<Relationship> {
+    use std::collections::HashSet;
+
+    let mut detected: Vec<Relationship> = Vec::new();
+    let already_linked = |a: &str, b: &str, det: &[Relationship]| -> bool {
+        existing.iter().chain(det.iter()).any(|r| {
+            (r.from_table == a && r.to_table == b) || (r.from_table == b && r.to_table == a)
+        })
+    };
+
+    for i in 0..tables.len() {
+        let t_a = &tables[i];
+        if t_a.row_count() == 0 {
+            continue;
+        }
+        for t_b in &tables[(i + 1)..] {
+            if t_b.row_count() == 0 || already_linked(&t_a.name, &t_b.name, &detected) {
+                continue;
+            }
+
+            let mut best: Option<((bool, bool, usize), Relationship)> = None;
+
+            for col_a in &t_a.columns {
+                let norm_a = normalize_ident(&col_a.name);
+                if norm_a.len() < 2 {
+                    continue;
+                }
+                let mut non_null_a = 0usize;
+                let mut unique_a: HashSet<String> = HashSet::new();
+                for v in &col_a.values {
+                    if !v.is_null() {
+                        non_null_a += 1;
+                        unique_a.insert(v.display());
+                    }
+                }
+                if non_null_a == 0 {
+                    continue;
+                }
+                let a_is_key = non_null_a == t_a.row_count() && unique_a.len() == non_null_a;
+
+                for col_b in &t_b.columns {
+                    if !compatible_key_types(col_a.dtype, col_b.dtype) {
+                        continue;
+                    }
+                    let norm_b = normalize_ident(&col_b.name);
+                    if norm_a != norm_b {
+                        continue;
+                    }
+                    let mut non_null_b = 0usize;
+                    let mut unique_b: HashSet<String> = HashSet::new();
+                    for v in &col_b.values {
+                        if !v.is_null() {
+                            non_null_b += 1;
+                            unique_b.insert(v.display());
+                        }
+                    }
+                    if non_null_b == 0 {
+                        continue;
+                    }
+                    let b_is_key = non_null_b == t_b.row_count() && unique_b.len() == non_null_b;
+                    if !a_is_key && !b_is_key {
+                        continue;
+                    }
+
+                    let (from_t, from_c, from_u, to_t, to_c, to_u, card) =
+                        if b_is_key && !a_is_key {
+                            (t_a, col_a, &unique_a, t_b, col_b, &unique_b, Cardinality::ManyToOne)
+                        } else if a_is_key && !b_is_key {
+                            (t_b, col_b, &unique_b, t_a, col_a, &unique_a, Cardinality::ManyToOne)
+                        } else if t_a.row_count() <= t_b.row_count() {
+                            (t_a, col_a, &unique_a, t_b, col_b, &unique_b, Cardinality::OneToOne)
+                        } else {
+                            (t_b, col_b, &unique_b, t_a, col_a, &unique_a, Cardinality::OneToOne)
+                        };
+
+                    let matched = from_u.iter().filter(|v| to_u.contains(*v)).count();
+                    if matched == 0 || (matched as f64 / from_u.len() as f64) < 0.5 {
+                        continue;
+                    }
+
+                    let score = (
+                        is_id_like(&norm_a),
+                        card == Cardinality::ManyToOne,
+                        matched,
+                    );
+                    if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                        best = Some((
+                            score,
+                            Relationship {
+                                from_table: from_t.name.clone(),
+                                from_col: from_c.name.clone(),
+                                to_table: to_t.name.clone(),
+                                to_col: to_c.name.clone(),
+                                cardinality: card,
+                            },
+                        ));
+                    }
+                }
+            }
+
+            if let Some((_, rel)) = best {
+                detected.push(rel);
+            }
+        }
+    }
+
+    detected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +349,65 @@ mod tests {
         );
         let csv_out = t.to_csv().expect("should export CSV");
         assert_eq!(csv_out, "Producto,Total\n\"Café, Especial\",42\n,10\n");
+    }
+
+    #[test]
+    fn auto_detects_accent_insensitive_keys_and_rejects_non_overlapping_cols() {
+        let categorias = Table::new(
+            "Categorías",
+            vec![
+                Column::new(
+                    "idcategoria",
+                    DataType::Integer,
+                    vec![Value::Int(1), Value::Int(2)],
+                ),
+                Column::new(
+                    "NombreCompañía",
+                    DataType::Text,
+                    vec![Value::text("CatA"), Value::text("CatB")],
+                ),
+            ],
+        );
+        let productos = Table::new(
+            "Productos",
+            vec![
+                Column::new(
+                    "IdCategoría",
+                    DataType::Integer,
+                    vec![Value::Int(1), Value::Int(1), Value::Int(2), Value::Int(99)],
+                ),
+                Column::new(
+                    "NombreCompañía",
+                    DataType::Text,
+                    vec![
+                        Value::text("Otro1"),
+                        Value::text("Otro2"),
+                        Value::text("Otro3"),
+                        Value::text("Otro4"),
+                    ],
+                ),
+            ],
+        );
+        let proveedores = Table::new(
+            "Proveedores",
+            vec![Column::new(
+                "NombreCompañía",
+                DataType::Text,
+                vec![Value::text("ProvX"), Value::text("ProvY")],
+            )],
+        );
+        let tables = [categorias, productos, proveedores];
+        let detected = auto_detect_relationships(&tables, &[]);
+        assert_eq!(
+            detected,
+            vec![Relationship {
+                from_table: "Productos".into(),
+                from_col: "IdCategoría".into(),
+                to_table: "Categorías".into(),
+                to_col: "idcategoria".into(),
+                cardinality: Cardinality::ManyToOne,
+            }]
+        );
+        assert!(auto_detect_relationships(&tables, &detected).is_empty());
     }
 }
