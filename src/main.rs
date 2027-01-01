@@ -3,8 +3,8 @@ mod pbix;
 mod ui;
 
 use data::dax::{
-    add_calculated_column, dax_function_hints, eval_calculated_table, parse_dax, split_assignment,
-    Measure,
+    add_calculated_column, dax_function_hints, eval_calculated_table, eval_dax_query, parse_dax,
+    split_assignment, Measure, DAX_REFERENCE,
 };
 use data::import::{load_json, SourceSpec};
 use data::query::Query;
@@ -15,11 +15,13 @@ use eframe::egui;
 use pbix::{
     AggFunc, DataTable, PbixDocument, ReportPage, VisualBindings, VisualContainer, VisualFormat,
 };
-use ui::import_dialog::ImportDialog;
+use ui::import_dialog::{ImportDialog, ImportResult};
 use ui::model_view::{render_model_diagram, ModelAction, ModelDiagramState};
 use ui::query_editor::QueryEditor;
 use ui::table_grid::render_table_grid;
-use ui::visual_renderer::{draw_visual, ActiveFilters, VISUAL_CATALOG};
+use ui::visual_renderer::{
+    draw_visual, format_visual_num_with, ActiveFilters, VisualNumberFormat, VISUAL_CATALOG,
+};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -73,11 +75,11 @@ impl RecentKind {
 
     fn icon(self) -> &'static str {
         match self {
-            RecentKind::Pbix => "📊",
-            RecentKind::Csv => "📄",
-            RecentKind::Excel => "📗",
-            RecentKind::Json => "🧾",
-            RecentKind::Project => "💼",
+            RecentKind::Pbix => "[PBIX]",
+            RecentKind::Csv => "[CSV]",
+            RecentKind::Excel => "[XLS]",
+            RecentKind::Json => "[JSON]",
+            RecentKind::Project => "[PRJ]",
         }
     }
 }
@@ -93,6 +95,8 @@ struct AppSettings {
     high_contrast: bool,
     ui_scale: f32,
     show_start_on_launch: bool,
+    visual_decimals: u8,
+    visual_show_all_decimals: bool,
     recent_files: Vec<RecentItem>,
 }
 
@@ -103,6 +107,8 @@ impl Default for AppSettings {
             high_contrast: false,
             ui_scale: 1.0,
             show_start_on_launch: true,
+            visual_decimals: 2,
+            visual_show_all_decimals: false,
             recent_files: Vec::new(),
         }
     }
@@ -147,6 +153,15 @@ impl AppSettings {
             .get("show_start_on_launch")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let visual_decimals = val
+            .get("visual_decimals")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.min(10) as u8)
+            .unwrap_or(2);
+        let visual_show_all_decimals = val
+            .get("visual_show_all_decimals")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let recent_files = val
             .get("recent_files")
             .and_then(|v| v.as_array())
@@ -168,7 +183,16 @@ impl AppSettings {
             high_contrast,
             ui_scale,
             show_start_on_launch,
+            visual_decimals,
+            visual_show_all_decimals,
             recent_files,
+        }
+    }
+
+    fn visual_number_format(&self) -> VisualNumberFormat {
+        VisualNumberFormat {
+            decimals: self.visual_decimals.min(10),
+            show_all: self.visual_show_all_decimals,
         }
     }
 
@@ -194,6 +218,8 @@ impl AppSettings {
             "high_contrast": self.high_contrast,
             "ui_scale": self.ui_scale,
             "show_start_on_launch": self.show_start_on_launch,
+            "visual_decimals": self.visual_decimals.min(10),
+            "visual_show_all_decimals": self.visual_show_all_decimals,
             "recent_files": recents,
         });
         if let Ok(s) = serde_json::to_string_pretty(&json) {
@@ -214,12 +240,19 @@ enum ViewMode {
     Report,
     Data,
     Model,
+    Dax,
 }
 
+#[derive(Clone, Copy)]
 enum DaxKind {
     Measure,
     Column,
     Table,
+}
+
+struct SavedDaxQuery {
+    name: String,
+    query: String,
 }
 
 struct DaxModal {
@@ -227,6 +260,7 @@ struct DaxModal {
     target_table: String,
     formula: String,
     error: Option<String>,
+    editing_index: Option<usize>,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -244,6 +278,17 @@ struct CombineModal {
     join_kind: JoinKind,
     new_name: String,
     error: Option<String>,
+}
+
+enum PendingDiscardAction {
+    CloseApp,
+    NewBlank,
+    OpenProjectDialog,
+    OpenPbixDialog,
+    OpenRecentPbix(std::path::PathBuf),
+    OpenRecentProject(std::path::PathBuf),
+    NewDatabaseFromStart,
+    NewManualFromStart,
 }
 
 struct PowerDataApp {
@@ -269,13 +314,25 @@ struct PowerDataApp {
     theme_applied: Option<(ThemeMode, bool, i32)>,
     show_start_screen: bool,
     show_settings_modal: bool,
+    fields_filter: String,
+    dax_query_text: String,
+    dax_query_name: String,
+    saved_dax_queries: Vec<SavedDaxQuery>,
+    active_dax_query_idx: Option<usize>,
+    dax_table_formulas: std::collections::HashMap<String, String>,
+    dax_query_result: Option<Result<Table, String>>,
+    show_dax_reference: bool,
+    saved_fingerprint: u64,
+    pending_discard: Option<PendingDiscardAction>,
+    allow_close: bool,
+    last_window_title: String,
 }
 
 impl PowerDataApp {
     fn new() -> Self {
         let settings = AppSettings::load();
         let show_start_screen = settings.show_start_on_launch;
-        Self {
+        let mut app = Self {
             doc: PbixDocument {
                 file_name: "NuevoProyecto.pbix".into(),
                 pages: vec![ReportPage {
@@ -310,6 +367,153 @@ impl PowerDataApp {
             theme_applied: None,
             show_start_screen,
             show_settings_modal: false,
+            fields_filter: String::new(),
+            dax_query_text: "// Escribe una consulta DAX (Ctrl+Enter para ejecutar)\nEVALUATE\nCALENDARAUTO()".into(),
+            dax_query_name: "Consulta 1".into(),
+            saved_dax_queries: Vec::new(),
+            active_dax_query_idx: None,
+            dax_table_formulas: std::collections::HashMap::new(),
+            dax_query_result: None,
+            show_dax_reference: true,
+            saved_fingerprint: 0,
+            pending_discard: None,
+            allow_close: false,
+            last_window_title: String::new(),
+        };
+        app.mark_clean();
+        app
+    }
+
+    fn project_fingerprint(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+
+        self.doc.pages.len().hash(&mut h);
+        for p in &self.doc.pages {
+            p.name.hash(&mut h);
+            p.display_name.hash(&mut h);
+            p.width.to_bits().hash(&mut h);
+            p.height.to_bits().hash(&mut h);
+            p.visuals.len().hash(&mut h);
+            for v in &p.visuals {
+                v.id.hash(&mut h);
+                v.visual_type.hash(&mut h);
+                v.title.hash(&mut h);
+                v.x.to_bits().hash(&mut h);
+                v.y.to_bits().hash(&mut h);
+                v.width.to_bits().hash(&mut h);
+                v.height.to_bits().hash(&mut h);
+                v.bindings.x_axis.hash(&mut h);
+                v.bindings.y_axis.len().hash(&mut h);
+                for (f, a) in &v.bindings.y_axis {
+                    f.hash(&mut h);
+                    agg_to_str(*a).hash(&mut h);
+                }
+                v.bindings.legend.hash(&mut h);
+                v.bindings.rows.hash(&mut h);
+                v.bindings.columns.hash(&mut h);
+                v.format.show_title.hash(&mut h);
+                v.format.show_labels.hash(&mut h);
+                v.format.accent_color.hash(&mut h);
+            }
+        }
+
+        self.queries.len().hash(&mut h);
+        for q in &self.queries {
+            q.name.hash(&mut h);
+            q.steps.len().hash(&mut h);
+            for s in &q.steps {
+                format!("{s:?}").hash(&mut h);
+            }
+        }
+
+        self.loaded_tables.len().hash(&mut h);
+        for t in &self.loaded_tables {
+            t.name.hash(&mut h);
+            t.row_count().hash(&mut h);
+            t.columns.len().hash(&mut h);
+            for c in &t.columns {
+                c.name.hash(&mut h);
+                dtype_to_str(c.dtype).hash(&mut h);
+                c.values.first().map(Value::display).hash(&mut h);
+                c.values.last().map(Value::display).hash(&mut h);
+            }
+        }
+
+        self.measures.len().hash(&mut h);
+        for m in &self.measures {
+            m.table.hash(&mut h);
+            m.name.hash(&mut h);
+            m.expression.hash(&mut h);
+        }
+
+        self.model_state.relationships.len().hash(&mut h);
+        for r in &self.model_state.relationships {
+            r.from_table.hash(&mut h);
+            r.from_col.hash(&mut h);
+            r.to_table.hash(&mut h);
+            r.to_col.hash(&mut h);
+            r.cardinality.label().hash(&mut h);
+        }
+
+        self.saved_dax_queries.len().hash(&mut h);
+        for q in &self.saved_dax_queries {
+            q.name.hash(&mut h);
+            q.query.hash(&mut h);
+        }
+
+        let mut formulas: Vec<_> = self.dax_table_formulas.iter().collect();
+        formulas.sort_by(|a, b| a.0.cmp(b.0));
+        formulas.len().hash(&mut h);
+        for (k, v) in formulas {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+
+        h.finish()
+    }
+
+    fn mark_clean(&mut self) {
+        self.saved_fingerprint = self.project_fingerprint();
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.project_fingerprint() != self.saved_fingerprint
+    }
+
+    fn request_or_run_discard(&mut self, action: PendingDiscardAction, ctx: &egui::Context) {
+        let needs_warn = match action {
+            PendingDiscardAction::CloseApp => self.is_dirty() || self.query_editor.is_some(),
+            _ => self.is_dirty(),
+        };
+        if needs_warn {
+            self.pending_discard = Some(action);
+        } else {
+            self.execute_discard_action(action, ctx);
+        }
+    }
+
+    fn execute_discard_action(&mut self, action: PendingDiscardAction, ctx: &egui::Context) {
+        match action {
+            PendingDiscardAction::CloseApp => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PendingDiscardAction::NewBlank => self.new_blank_project(),
+            PendingDiscardAction::OpenProjectDialog => self.open_project_dialog(),
+            PendingDiscardAction::OpenPbixDialog => self.open_pbix_dialog(),
+            PendingDiscardAction::OpenRecentPbix(p) => self.load_pbix_path(&p),
+            PendingDiscardAction::OpenRecentProject(p) => self.load_project_path(&p),
+            PendingDiscardAction::NewDatabaseFromStart => {
+                self.new_blank_project();
+                self.import_dialog = Some(ImportDialog::open_database());
+            }
+            PendingDiscardAction::NewManualFromStart => {
+                self.new_blank_project();
+                self.import_dialog = Some(ImportDialog::open_manual());
+            }
         }
     }
 
@@ -330,7 +534,12 @@ impl PowerDataApp {
         self.queries.clear();
         self.loaded_tables.clear();
         self.dax_tables.clear();
+        self.dax_table_formulas.clear();
         self.measures.clear();
+        self.saved_dax_queries.clear();
+        self.active_dax_query_idx = None;
+        self.dax_query_name = "Consulta 1".into();
+        self.dax_query_result = None;
         self.active_page = 0;
         self.active_data_table = 0;
         self.selected_visual = None;
@@ -340,6 +549,7 @@ impl PowerDataApp {
         self.model_state.relationships.clear();
         self.view_mode = ViewMode::Report;
         self.show_start_screen = false;
+        self.mark_clean();
     }
 
     fn load_pbix_path(&mut self, path: &std::path::Path) {
@@ -351,6 +561,7 @@ impl PowerDataApp {
                 }
                 self.status_error = None;
                 self.show_start_screen = false;
+                self.mark_clean();
                 self.settings
                     .push_recent(path.to_path_buf(), RecentKind::Pbix);
                 return;
@@ -370,6 +581,7 @@ impl PowerDataApp {
                 self.model_state.positions.clear();
                 self.model_state.relationships.clear();
                 self.show_start_screen = false;
+                self.mark_clean();
                 self.settings
                     .push_recent(path.to_path_buf(), RecentKind::Pbix);
             }
@@ -450,13 +662,13 @@ impl PowerDataApp {
         }
     }
 
-    fn save_project_dialog(&mut self) {
+    fn save_project_dialog(&mut self) -> bool {
         let prefer_pbix = self.doc.file_name.to_lowercase().ends_with(".pbix")
             && self.doc.file_name != "NuevoProyecto.pbix";
-        self.save_project_dialog_with_ext(prefer_pbix);
+        self.save_project_dialog_with_ext(prefer_pbix)
     }
 
-    fn save_project_dialog_with_ext(&mut self, default_pbix: bool) {
+    fn save_project_dialog_with_ext(&mut self, default_pbix: bool) -> bool {
         let stem = self
             .doc
             .file_name
@@ -503,16 +715,19 @@ impl PowerDataApp {
                         self.doc.file_name = name.to_string();
                     }
                     self.status_error = None;
+                    self.mark_clean();
                     let kind = if is_pbix {
                         RecentKind::Pbix
                     } else {
                         RecentKind::Project
                     };
                     self.settings.push_recent(path, kind);
+                    return true;
                 }
                 Err(err) => self.status_error = Some(err),
             }
         }
+        false
     }
 
     fn open_project_dialog(&mut self) {
@@ -544,6 +759,7 @@ impl PowerDataApp {
                 }
                 self.status_error = None;
                 self.show_start_screen = false;
+                self.mark_clean();
                 self.settings
                     .push_recent(path.to_path_buf(), RecentKind::Project);
             }
@@ -652,6 +868,12 @@ impl PowerDataApp {
             })
             .collect();
 
+        let dax_queries_json: Vec<serde_json::Value> = self
+            .saved_dax_queries
+            .iter()
+            .map(|q| serde_json::json!({ "name": q.name, "query": q.query }))
+            .collect();
+
         let root = serde_json::json!({
             "version": 1,
             "file_name": self.doc.file_name,
@@ -659,6 +881,8 @@ impl PowerDataApp {
             "tables": tables,
             "measures": measures,
             "relationships": rels,
+            "dax_queries": dax_queries_json,
+            "dax_table_formulas": self.dax_table_formulas,
         });
         serde_json::to_string_pretty(&root).map_err(|e| format!("Error al serializar: {e}"))
     }
@@ -846,6 +1070,29 @@ impl PowerDataApp {
             }
         }
 
+        let mut saved_dax_queries = Vec::new();
+        if let Some(dq_arr) = root.get("dax_queries").and_then(|v| v.as_array()) {
+            for item in dq_arr {
+                if let (Some(name), Some(query)) = (
+                    item.get("name").and_then(|x| x.as_str()),
+                    item.get("query").and_then(|x| x.as_str()),
+                ) {
+                    saved_dax_queries.push(SavedDaxQuery {
+                        name: name.to_string(),
+                        query: query.to_string(),
+                    });
+                }
+            }
+        }
+        let mut dax_table_formulas = std::collections::HashMap::new();
+        if let Some(map) = root.get("dax_table_formulas").and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                if let Some(f) = v.as_str() {
+                    dax_table_formulas.insert(k.clone(), f.to_string());
+                }
+            }
+        }
+
         self.doc = PbixDocument {
             file_name,
             pages,
@@ -855,8 +1102,12 @@ impl PowerDataApp {
         };
         self.queries.clear();
         self.dax_tables = loaded;
+        self.dax_table_formulas = dax_table_formulas;
         self.apply_queries();
         self.measures = measures;
+        self.saved_dax_queries = saved_dax_queries;
+        self.active_dax_query_idx = None;
+        self.dax_query_result = None;
         self.model_state = ModelDiagramState::default();
         self.model_state.relationships = relationships;
         self.active_page = 0;
@@ -908,20 +1159,57 @@ impl PowerDataApp {
         self.status_error = first_err;
     }
 
-    fn add_queries(&mut self, incoming: Vec<Query>, open_editor: bool) {
+    fn add_import_result(&mut self, res: ImportResult) {
         let mut first_idx = self.queries.len();
-        for mut q in incoming {
+        let mut name_map = std::collections::HashMap::new();
+        for mut q in res.queries {
+            let orig = q.name.clone();
             let name = unique_name(&q.name, |n| {
                 self.queries.iter().any(|x| x.name == n)
                     || self.dax_tables.iter().any(|x| x.name == n)
             });
+            name_map.insert(orig.to_ascii_lowercase(), name.clone());
             q.name = name;
             self.queries.push(q);
+        }
+        for mut rel in res.relationships {
+            if let Some(mapped) = name_map.get(&rel.from_table.to_ascii_lowercase()) {
+                rel.from_table = mapped.clone();
+            }
+            if let Some(mapped) = name_map.get(&rel.to_table.to_ascii_lowercase()) {
+                rel.to_table = mapped.clone();
+            }
+            let (Some((from_table, from_col)), Some((to_table, to_col))) = (
+                resolve_canonical_table_col(
+                    &self.queries,
+                    &self.loaded_tables,
+                    &rel.from_table,
+                    &rel.from_col,
+                ),
+                resolve_canonical_table_col(
+                    &self.queries,
+                    &self.loaded_tables,
+                    &rel.to_table,
+                    &rel.to_col,
+                ),
+            ) else {
+                continue;
+            };
+            if from_table == to_table {
+                continue;
+            }
+            rel.from_table = from_table;
+            rel.from_col = from_col;
+            rel.to_table = to_table;
+            rel.to_col = to_col;
+            if !self.model_state.relationships.contains(&rel) {
+                self.model_state.relationships.push(rel);
+            }
         }
         if first_idx >= self.queries.len() {
             first_idx = self.queries.len().saturating_sub(1);
         }
-        if open_editor && !self.queries.is_empty() {
+        if res.open_editor && !self.queries.is_empty() {
             self.query_editor = Some(QueryEditor::new(self.queries.clone(), first_idx));
         } else {
             self.apply_queries();
@@ -930,6 +1218,18 @@ impl PowerDataApp {
                 self.view_mode = ViewMode::Data;
             }
         }
+        if self.status_error.is_none() {
+            self.status_error = res.warning;
+        }
+    }
+
+    fn add_queries(&mut self, incoming: Vec<Query>, open_editor: bool) {
+        self.add_import_result(ImportResult {
+            queries: incoming,
+            relationships: Vec::new(),
+            open_editor,
+            warning: None,
+        });
     }
 
     fn all_field_tables(&self) -> Vec<DataTable> {
@@ -959,6 +1259,23 @@ impl PowerDataApp {
 
 impl eframe::App for PowerDataApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let title = if self.is_dirty() {
+            format!("PowerData - *{} (sin guardar)", self.doc.file_name)
+        } else {
+            format!("PowerData - {}", self.doc.file_name)
+        };
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.is_dirty() || self.query_editor.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_discard = Some(PendingDiscardAction::CloseApp);
+            }
+        }
+
         self.apply_theme(ctx);
         self.handle_keyboard_shortcuts(ctx);
 
@@ -969,11 +1286,12 @@ impl eframe::App for PowerDataApp {
                 if let Some(result) = dlg.show(ctx) {
                     self.import_dialog = None;
                     if let Some(res) = result {
-                        self.add_queries(res.queries, res.open_editor);
+                        self.add_import_result(res);
                     }
                 }
             }
             self.show_settings_modal(ctx);
+            self.show_unsaved_warning_modal(ctx);
             return;
         }
 
@@ -989,6 +1307,7 @@ impl eframe::App for PowerDataApp {
                 }
                 self.query_editor = None;
             }
+            self.show_unsaved_warning_modal(ctx);
             return;
         }
 
@@ -1005,50 +1324,57 @@ impl eframe::App for PowerDataApp {
                     ui.separator();
 
                     if ui
-                        .button("🏠 Inicio")
+                        .button("Inicio")
                         .on_hover_text("Volver al menú inicial")
                         .clicked()
                     {
                         self.show_start_screen = true;
                     }
 
-                    ui.menu_button("📂 Abrir", |ui| {
-                        if ui.button("💼 Proyecto PowerData (.pdata)...").clicked() {
+                    ui.menu_button("Abrir", |ui| {
+                        if ui.button("Proyecto PowerData (.pdata)...").clicked() {
                             ui.close_menu();
-                            self.open_project_dialog();
+                            self.request_or_run_discard(
+                                PendingDiscardAction::OpenProjectDialog,
+                                ctx,
+                            );
                         }
-                        if ui.button("📊 Archivo Power BI (.pbix / .pbit)...").clicked() {
+                        if ui.button("Archivo Power BI (.pbix / .pbit)...").clicked() {
                             ui.close_menu();
-                            self.open_pbix_dialog();
-                        }
-                    });
-
-                    ui.menu_button("💾 Guardar", |ui| {
-                        if ui.button("💼 Guardar como Proyecto (.pdata)...").clicked() {
-                            ui.close_menu();
-                            self.save_project_dialog_with_ext(false);
-                        }
-                        if ui.button("📊 Guardar como Power BI (.pbix)...").clicked() {
-                            ui.close_menu();
-                            self.save_project_dialog_with_ext(true);
+                            self.request_or_run_discard(PendingDiscardAction::OpenPbixDialog, ctx);
                         }
                     });
 
-                    ui.menu_button("📥 Obtener datos", |ui| {
-                        if ui.button("📄 Texto o CSV...").clicked() {
+                    ui.menu_button("Guardar", |ui| {
+                        if ui.button("Guardar como Proyecto (.pdata)...").clicked() {
+                            ui.close_menu();
+                            let _ = self.save_project_dialog_with_ext(false);
+                        }
+                        if ui.button("Guardar como Power BI (.pbix)...").clicked() {
+                            ui.close_menu();
+                            let _ = self.save_project_dialog_with_ext(true);
+                        }
+                    });
+
+                    ui.menu_button("Obtener datos", |ui| {
+                        if ui.button("Texto o CSV...").clicked() {
                             ui.close_menu();
                             self.open_csv_dialog();
                         }
-                        if ui.button("📊 Libro de Excel...").clicked() {
+                        if ui.button("Libro de Excel...").clicked() {
                             ui.close_menu();
                             self.open_excel_dialog();
                         }
-                        if ui.button("🧾 Archivo JSON...").clicked() {
+                        if ui.button("Archivo JSON...").clicked() {
                             ui.close_menu();
                             self.open_json_dialog();
                         }
+                        if ui.button("Base de datos (SQL)...").clicked() {
+                            ui.close_menu();
+                            self.import_dialog = Some(ImportDialog::open_database());
+                        }
                         ui.separator();
-                        if ui.button("📝 Especificar datos (Pegar)...").clicked() {
+                        if ui.button("Especificar datos (Pegar)...").clicked() {
                             ui.close_menu();
                             self.import_dialog = Some(ImportDialog::open_manual());
                         }
@@ -1057,7 +1383,7 @@ impl eframe::App for PowerDataApp {
                     if ui
                         .add_enabled(
                             self.loaded_tables.len() >= 2,
-                            egui::Button::new("🔗 Combinar"),
+                            egui::Button::new("Combinar"),
                         )
                         .on_hover_text("Combinar (JOIN) o Anexar (UNION) tablas")
                         .clicked()
@@ -1081,7 +1407,7 @@ impl eframe::App for PowerDataApp {
                     if ui
                         .add_enabled(
                             !self.queries.is_empty(),
-                            egui::Button::new("⚙ Transformar datos"),
+                            egui::Button::new("Transformar datos"),
                         )
                         .clicked()
                     {
@@ -1092,36 +1418,56 @@ impl eframe::App for PowerDataApp {
                     }
 
                     if ui
-                        .add_enabled(!self.queries.is_empty(), egui::Button::new("🔄 Actualizar"))
+                        .add_enabled(!self.queries.is_empty(), egui::Button::new("Actualizar"))
                         .clicked()
                     {
+                        let mut refresh_err = None;
                         for q in &mut self.queries {
-                            let _ = q.refresh();
+                            if let Err(e) = q.refresh() {
+                                if refresh_err.is_none() {
+                                    refresh_err = Some(format!("Error al actualizar '{}': {e}", q.name));
+                                }
+                            }
                         }
                         self.apply_queries();
+                        if let Some(e) = refresh_err {
+                            self.status_error = Some(e);
+                        }
                     }
 
-                    if ui.button("📐 Medida DAX").clicked() {
+                    if ui.button("Medida DAX").clicked() {
                         let tname = field_tables_first(&self.loaded_tables, &self.doc.tables);
                         self.dax_modal = Some(DaxModal {
                             kind: DaxKind::Measure,
                             target_table: tname.clone(),
                             formula: format!("Total = SUM({tname}[Columna])"),
                             error: None,
+                            editing_index: None,
                         });
                     }
 
-                    if ui.button("📊 Tabla DAX").clicked() {
+                    if ui.button("Tabla DAX").clicked() {
                         self.dax_modal = Some(DaxModal {
                             kind: DaxKind::Table,
                             target_table: String::new(),
                             formula: "Calendario = CALENDAR(DATE(2024,1,1), DATE(2024,12,31))".into(),
                             error: None,
+                            editing_index: None,
                         });
                     }
 
                     ui.separator();
-                    ui.label(egui::RichText::new(&self.doc.file_name).strong());
+                    if self.is_dirty() {
+                        ui.label(
+                            egui::RichText::new(format!("{} *", self.doc.file_name)).strong(),
+                        );
+                        ui.colored_label(
+                            egui::Color32::from_rgb(217, 155, 38),
+                            egui::RichText::new("Sin guardar").small(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new(&self.doc.file_name).strong());
+                    }
 
                     if let Some(err) = &self.status_error {
                         ui.separator();
@@ -1131,15 +1477,15 @@ impl eframe::App for PowerDataApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(8.0);
                         if ui
-                            .button("⚙ Config")
+                            .button("Config")
                             .on_hover_text("Configuración de apariencia e inicio")
                             .clicked()
                         {
                             self.show_settings_modal = true;
                         }
                         let theme_lbl = match self.settings.theme {
-                            ThemeMode::Dark => "☀ Claro",
-                            ThemeMode::Light => "🌙 Oscuro",
+                            ThemeMode::Dark => "Claro",
+                            ThemeMode::Light => "Oscuro",
                         };
                         if ui
                             .button(theme_lbl)
@@ -1156,74 +1502,61 @@ impl eframe::App for PowerDataApp {
                 });
             });
 
-        // Left Rail (Report / Data / Model)
+        // Left Rail (Report / Data / Model / DAX)
         egui::SidePanel::left("left_rail")
-            .exact_width(88.0)
+            .exact_width(76.0)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(12.0);
-                    let rail_size = egui::vec2(74.0, 56.0);
+                    ui.add_space(10.0);
+                    let rail_size = egui::vec2(64.0, 42.0);
+                    let accent = self.brand_color();
                     let sel_fg = self.selected_text_color();
-                    let rail_text = |lbl: &str, active: bool| {
-                        let rt = egui::RichText::new(lbl).size(13.5);
+                    let mut draw_rail = |label: &str, mode: ViewMode, tip: &str| {
+                        let active = self.view_mode == mode;
+                        let rt = egui::RichText::new(label).size(12.5);
+                        let rt = if active { rt.strong().color(sel_fg) } else { rt };
+                        let resp = ui
+                            .add_sized(rail_size, egui::Button::new(rt).selected(active))
+                            .on_hover_text(tip);
                         if active {
-                            rt.strong().color(sel_fg)
-                        } else {
-                            rt
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(resp.rect.min.x - 4.0, resp.rect.min.y + 4.0),
+                                egui::pos2(resp.rect.min.x - 1.0, resp.rect.max.y - 4.0),
+                            );
+                            ui.painter().rect_filled(bar, 1.0, accent);
                         }
+                        if resp.clicked() {
+                            self.view_mode = mode;
+                        }
+                        ui.add_space(6.0);
                     };
-                    if ui
-                        .add_sized(
-                            rail_size,
-                            egui::Button::new(rail_text("📊\nInforme", self.view_mode == ViewMode::Report))
-                                .selected(self.view_mode == ViewMode::Report),
-                        )
-                        .on_hover_text("Vista de Informe (Ctrl+1)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::Report;
-                    }
-                    ui.add_space(10.0);
-                    if ui
-                        .add_sized(
-                            rail_size,
-                            egui::Button::new(rail_text("📋\nDatos", self.view_mode == ViewMode::Data))
-                                .selected(self.view_mode == ViewMode::Data),
-                        )
-                        .on_hover_text("Vista de Datos (Ctrl+2)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::Data;
-                    }
-                    ui.add_space(10.0);
-                    if ui
-                        .add_sized(
-                            rail_size,
-                            egui::Button::new(rail_text("🔗\nModelo", self.view_mode == ViewMode::Model))
-                                .selected(self.view_mode == ViewMode::Model),
-                        )
-                        .on_hover_text("Vista de Modelo ER (Ctrl+3)")
-                        .clicked()
-                    {
-                        self.view_mode = ViewMode::Model;
-                    }
+                    draw_rail("Informe", ViewMode::Report, "Vista de Informe (Ctrl+1)");
+                    draw_rail("Datos", ViewMode::Data, "Vista de Datos (Ctrl+2)");
+                    draw_rail("Modelo", ViewMode::Model, "Vista de Modelo ER (Ctrl+3)");
+                    draw_rail("DAX", ViewMode::Dax, "Vista de Consultas DAX (Ctrl+4)");
                 });
             });
 
-        // Right Panels: Fields + Visualizations
+        // Right Panels: Searchable Fields + Contextual Inspector
         let field_tables = self.all_field_tables();
         egui::SidePanel::right("right_panels")
-            .default_width(310.0)
-            .min_width(260.0)
+            .default_width(300.0)
+            .min_width(250.0)
             .show(ctx, |ui| {
                 ui.heading("Campos");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.fields_filter)
+                        .hint_text("Buscar tabla, columna o medida...")
+                        .desired_width(ui.available_width()),
+                );
                 ui.separator();
                 let fields_max_h = if self.view_mode == ViewMode::Report && self.selected_visual.is_some() {
-                    165.0
+                    160.0
                 } else {
-                    240.0
+                    230.0
                 };
+                let filter_q = self.fields_filter.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
                     .id_salt("fields_scroll")
                     .max_height(fields_max_h)
@@ -1232,24 +1565,48 @@ impl eframe::App for PowerDataApp {
                             ui.weak("No se detectaron tablas.");
                         } else {
                             let mut open_query_idx: Option<usize> = None;
+                            let mut open_dax_table_idx: Option<usize> = None;
                             let mut refresh_query_idx: Option<usize> = None;
                             let mut export_table_idx: Option<usize> = None;
                             let mut delete_table_name: Option<String> = None;
                             let mut delete_measure: Option<(String, String)> = None;
+                            let mut edit_measure_idx: Option<usize> = None;
                             for table in &field_tables {
-                                let hdr = egui::CollapsingHeader::new(format!("🗂 {}", table.name))
+                                let t_matches = filter_q.is_empty()
+                                    || table.name.to_ascii_lowercase().contains(&filter_q);
+                                let visible_cols: Vec<&String> = table
+                                    .columns
+                                    .iter()
+                                    .filter(|c| t_matches || c.to_ascii_lowercase().contains(&filter_q))
+                                    .collect();
+                                if !t_matches && visible_cols.is_empty() {
+                                    continue;
+                                }
+                                let hdr = egui::CollapsingHeader::new(table.name.as_str())
                                     .default_open(true)
                                     .show(ui, |ui| {
-                                        for col in &table.columns {
-                                            let is_m = self
+                                        for col in visible_cols {
+                                            let m_pos = self
                                                 .measures
                                                 .iter()
-                                                .any(|m| m.table == table.name && &m.name == col);
-                                            let prefix = if is_m { "  📐" } else { "  •" };
-                                            let lbl = ui.label(format!("{prefix} {col}"));
-                                            if is_m {
+                                                .position(|m| m.table == table.name && &m.name == col);
+                                            if let Some(mi) = m_pos {
+                                                let expr_tip = self.measures[mi].expression.clone();
+                                                let lbl = ui
+                                                    .add(
+                                                        egui::Label::new(format!("[M] {col}"))
+                                                            .sense(egui::Sense::click()),
+                                                    )
+                                                    .on_hover_text(format!("{col} = {expr_tip}\n(Clic para editar)"));
+                                                if lbl.clicked() {
+                                                    edit_measure_idx = Some(mi);
+                                                }
                                                 lbl.context_menu(|ui| {
-                                                    if ui.button("🗑 Eliminar medida").clicked() {
+                                                    if ui.button("Editar medida (DAX)...").clicked() {
+                                                        edit_measure_idx = Some(mi);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Eliminar medida").clicked() {
                                                         delete_measure = Some((
                                                             table.name.clone(),
                                                             col.clone(),
@@ -1257,6 +1614,8 @@ impl eframe::App for PowerDataApp {
                                                         ui.close_menu();
                                                     }
                                                 });
+                                            } else {
+                                                ui.label(format!("  - {col}"));
                                             }
                                         }
                                     });
@@ -1266,7 +1625,7 @@ impl eframe::App for PowerDataApp {
                                         .first()
                                         .cloned()
                                         .unwrap_or_else(|| "Columna".into());
-                                    if ui.button("📐 Nueva medida (DAX)...").clicked() {
+                                    if ui.button("Nueva medida (DAX)...").clicked() {
                                         self.dax_modal = Some(DaxModal {
                                             kind: DaxKind::Measure,
                                             target_table: table.name.clone(),
@@ -1275,10 +1634,11 @@ impl eframe::App for PowerDataApp {
                                                 table.name
                                             ),
                                             error: None,
+                                            editing_index: None,
                                         });
                                         ui.close_menu();
                                     }
-                                    if ui.button("➕ Nueva columna (DAX)...").clicked() {
+                                    if ui.button("Nueva columna (DAX)...").clicked() {
                                         self.dax_modal = Some(DaxModal {
                                             kind: DaxKind::Column,
                                             target_table: table.name.clone(),
@@ -1287,10 +1647,11 @@ impl eframe::App for PowerDataApp {
                                                 table.name
                                             ),
                                             error: None,
+                                            editing_index: None,
                                         });
                                         ui.close_menu();
                                     }
-                                    if ui.button("📊 Nueva tabla (DAX)...").clicked() {
+                                    if ui.button("Nueva tabla (DAX)...").clicked() {
                                         self.dax_modal = Some(DaxModal {
                                             kind: DaxKind::Table,
                                             target_table: table.name.clone(),
@@ -1299,6 +1660,7 @@ impl eframe::App for PowerDataApp {
                                                 table.name, table.name, table.name, table.name
                                             ),
                                             error: None,
+                                            editing_index: None,
                                         });
                                         ui.close_menu();
                                     }
@@ -1306,7 +1668,7 @@ impl eframe::App for PowerDataApp {
                                         self.loaded_tables.iter().position(|t| t.name == table.name)
                                     {
                                         ui.separator();
-                                        if ui.button("💾 Exportar a CSV...").clicked() {
+                                        if ui.button("Exportar a CSV...").clicked() {
                                             export_table_idx = Some(ti);
                                             ui.close_menu();
                                         }
@@ -1314,12 +1676,19 @@ impl eframe::App for PowerDataApp {
                                     if let Some(qi) =
                                         self.queries.iter().position(|q| q.name == table.name)
                                     {
-                                        if ui.button("⚙ Editar consulta (Power Query)").clicked() {
+                                        if ui.button("Editar consulta (Power Query)").clicked() {
                                             open_query_idx = Some(qi);
                                             ui.close_menu();
                                         }
-                                        if ui.button("🔄 Actualizar datos").clicked() {
+                                        if ui.button("Actualizar datos").clicked() {
                                             refresh_query_idx = Some(qi);
+                                            ui.close_menu();
+                                        }
+                                    } else if let Some(di) =
+                                        self.dax_tables.iter().position(|t| t.name == table.name)
+                                    {
+                                        if ui.button("Editar fórmula DAX...").clicked() {
+                                            open_dax_table_idx = Some(di);
                                             ui.close_menu();
                                         }
                                     }
@@ -1327,7 +1696,7 @@ impl eframe::App for PowerDataApp {
                                         || self.dax_tables.iter().any(|t| t.name == table.name);
                                     if is_user_table {
                                         ui.separator();
-                                        if ui.button("🗑 Eliminar tabla").clicked() {
+                                        if ui.button("Eliminar tabla").clicked() {
                                             delete_table_name = Some(table.name.clone());
                                             ui.close_menu();
                                         }
@@ -1338,11 +1707,22 @@ impl eframe::App for PowerDataApp {
                                 self.query_editor =
                                     Some(QueryEditor::new(self.queries.clone(), qi));
                             }
+                            if let Some(di) = open_dax_table_idx {
+                                self.open_edit_dax_table(di);
+                            }
+                            if let Some(mi) = edit_measure_idx {
+                                self.open_edit_measure(mi);
+                            }
                             if let Some(qi) = refresh_query_idx {
-                                if let Some(q) = self.queries.get_mut(qi) {
-                                    let _ = q.refresh();
-                                }
+                                let refresh_err = self.queries.get_mut(qi).and_then(|q| {
+                                    q.refresh()
+                                        .err()
+                                        .map(|e| format!("Error al actualizar '{}': {e}", q.name))
+                                });
                                 self.apply_queries();
+                                if let Some(e) = refresh_err {
+                                    self.status_error = Some(e);
+                                }
                             }
                             if let Some(ti) = export_table_idx {
                                 self.export_table_csv_dialog(ti);
@@ -1377,7 +1757,45 @@ impl eframe::App for PowerDataApp {
                         ui.separator();
                         self.render_model_inspector(ui, &field_tables);
                     }
+                    ViewMode::Dax => {
+                        ui.heading("Consultas DAX");
+                        ui.separator();
+                        self.render_dax_inspector(ui);
+                    }
                 }
+            });
+
+        // Bottom Status Bar (clean-ui desktop bar)
+        egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(24.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let total_rows: usize = self.loaded_tables.iter().map(|t| t.row_count()).sum();
+                    ui.weak(&self.doc.file_name);
+                    ui.separator();
+                    ui.weak(format!(
+                        "{} tablas ({} filas)",
+                        self.loaded_tables.len(),
+                        total_rows
+                    ));
+                    ui.separator();
+                    ui.weak(format!("{} relaciones", self.model_state.relationships.len()));
+                    let active_f: usize = self
+                        .active_filters
+                        .values()
+                        .filter(|s| !s.is_empty())
+                        .count();
+                    if active_f > 0 {
+                        ui.separator();
+                        ui.colored_label(self.brand_color(), format!("{active_f} filtros activos"));
+                        if ui.small_button("Limpiar filtros").clicked() {
+                            self.active_filters.clear();
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(format!("Zoom: {}%", (self.settings.ui_scale * 100.0).round()));
+                    });
+                });
             });
 
         // Bottom Page Tabs (only in Report mode)
@@ -1470,7 +1888,7 @@ impl eframe::App for PowerDataApp {
                             self.selected_visual = None;
                         }
                         if ui
-                            .button("➕ Nueva página")
+                            .button("+ Nueva página")
                             .on_hover_text("Agregar nueva página")
                             .clicked()
                         {
@@ -1487,7 +1905,7 @@ impl eframe::App for PowerDataApp {
                         }
                         if !self.active_filters.is_empty() {
                             ui.separator();
-                            if ui.button("🧹 Limpiar filtros").clicked() {
+                            if ui.button("Limpiar filtros").clicked() {
                                 self.active_filters.clear();
                             }
                         }
@@ -1500,6 +1918,7 @@ impl eframe::App for PowerDataApp {
             ViewMode::Report => self.render_report_canvas(ui),
             ViewMode::Data => self.render_data_view(ui),
             ViewMode::Model => self.render_model_view(ui, ctx),
+            ViewMode::Dax => self.render_dax_view(ui),
         });
 
         // Modal import dialog (if active)
@@ -1507,7 +1926,7 @@ impl eframe::App for PowerDataApp {
             if let Some(result) = dlg.show(ctx) {
                 self.import_dialog = None;
                 if let Some(res) = result {
-                    self.add_queries(res.queries, res.open_editor);
+                    self.add_import_result(res);
                 }
             }
         }
@@ -1520,6 +1939,9 @@ impl eframe::App for PowerDataApp {
 
         // Modal Settings (if active)
         self.show_settings_modal(ctx);
+
+        // Modal unsaved changes warning (if active)
+        self.show_unsaved_warning_modal(ctx);
     }
 }
 
@@ -1542,6 +1964,10 @@ impl PowerDataApp {
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.pending_discard.is_some() {
+                self.pending_discard = None;
+                return;
+            }
             if self.dax_modal.is_some() {
                 self.dax_modal = None;
                 return;
@@ -1563,12 +1989,13 @@ impl PowerDataApp {
             return;
         }
 
-        let (ctrl, k1, k2, k3, ks, ko, kplus, kminus, k0, kdel) = ctx.input(|i| {
+        let (ctrl, k1, k2, k3, k4, ks, ko, kplus, kminus, k0, kdel) = ctx.input(|i| {
             (
                 i.modifiers.ctrl || i.modifiers.command,
                 i.key_pressed(egui::Key::Num1),
                 i.key_pressed(egui::Key::Num2),
                 i.key_pressed(egui::Key::Num3),
+                i.key_pressed(egui::Key::Num4),
                 i.key_pressed(egui::Key::S),
                 i.key_pressed(egui::Key::O),
                 i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals),
@@ -1584,10 +2011,12 @@ impl PowerDataApp {
             self.view_mode = ViewMode::Data;
         } else if ctrl && k3 && !self.show_start_screen {
             self.view_mode = ViewMode::Model;
+        } else if ctrl && k4 && !self.show_start_screen {
+            self.view_mode = ViewMode::Dax;
         } else if ctrl && ks && !self.show_start_screen {
-            self.save_project_dialog();
+            let _ = self.save_project_dialog();
         } else if ctrl && ko {
-            self.open_project_dialog();
+            self.request_or_run_discard(PendingDiscardAction::OpenProjectDialog, ctx);
         } else if ctrl && kplus {
             self.settings.ui_scale = (self.settings.ui_scale + 0.25).min(2.0);
             self.settings.save();
@@ -1619,10 +2048,37 @@ impl PowerDataApp {
             ThemeMode::Dark => egui::Visuals::dark(),
             ThemeMode::Light => egui::Visuals::light(),
         };
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
-        visuals.window_corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(4);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(4);
+        visuals.window_corner_radius = egui::CornerRadius::same(6);
+
+        if !self.settings.high_contrast {
+            match self.settings.theme {
+                ThemeMode::Dark => {
+                    visuals.extreme_bg_color = egui::Color32::from_rgb(24, 24, 27);
+                    visuals.panel_fill = egui::Color32::from_rgb(31, 31, 35);
+                    visuals.window_fill = egui::Color32::from_rgb(31, 31, 35);
+                    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(39, 39, 42);
+                    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(39, 39, 42);
+                    visuals.widgets.inactive.bg_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 52, 60));
+                    visuals.window_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(52, 52, 60));
+                }
+                ThemeMode::Light => {
+                    visuals.extreme_bg_color = egui::Color32::from_rgb(244, 244, 245);
+                    visuals.panel_fill = egui::Color32::WHITE;
+                    visuals.window_fill = egui::Color32::WHITE;
+                    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(236, 236, 240);
+                    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(236, 236, 240);
+                    visuals.widgets.inactive.bg_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(212, 212, 216));
+                    visuals.window_stroke =
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(212, 212, 216));
+                }
+            }
+        }
 
         let (sel_bg, sel_fg, hover_border) = match (self.settings.theme, self.settings.high_contrast) {
             (ThemeMode::Dark, true) => (
@@ -1631,9 +2087,9 @@ impl PowerDataApp {
                 egui::Color32::from_rgb(255, 230, 0),
             ),
             (ThemeMode::Dark, false) => (
-                egui::Color32::from_rgb(235, 185, 25),
+                egui::Color32::from_rgb(229, 169, 18),
                 egui::Color32::BLACK,
-                egui::Color32::from_rgb(242, 200, 17),
+                egui::Color32::from_rgb(229, 169, 18),
             ),
             (ThemeMode::Light, true) => (
                 egui::Color32::from_rgb(0, 75, 170),
@@ -1641,9 +2097,9 @@ impl PowerDataApp {
                 egui::Color32::from_rgb(0, 75, 170),
             ),
             (ThemeMode::Light, false) => (
-                egui::Color32::from_rgb(20, 105, 195),
+                egui::Color32::from_rgb(29, 95, 167),
                 egui::Color32::WHITE,
-                egui::Color32::from_rgb(20, 105, 195),
+                egui::Color32::from_rgb(29, 95, 167),
             ),
         };
         visuals.selection.bg_fill = sel_bg;
@@ -1688,12 +2144,12 @@ impl PowerDataApp {
                     ui.weak("— BI de código abierto para Linux y escritorio");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(12.0);
-                        if ui.button("⚙ Configuración").clicked() {
+                        if ui.button("Configuración").clicked() {
                             self.show_settings_modal = true;
                         }
                         let theme_lbl = match self.settings.theme {
-                            ThemeMode::Dark => "☀ Modo claro",
-                            ThemeMode::Light => "🌙 Modo oscuro",
+                            ThemeMode::Dark => "Modo claro",
+                            ThemeMode::Light => "Modo oscuro",
                         };
                         if ui.button(theme_lbl).clicked() {
                             self.settings.theme = match self.settings.theme {
@@ -1721,59 +2177,80 @@ impl PowerDataApp {
 
                             let btn_size = egui::vec2(340.0, 38.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("📄  Nuevo proyecto en blanco"))
+                                .add_sized(btn_size, egui::Button::new("Nuevo proyecto en blanco"))
                                 .clicked()
                             {
-                                self.new_blank_project();
+                                self.request_or_run_discard(PendingDiscardAction::NewBlank, ctx);
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("💼  Abrir proyecto (.pdata)..."))
+                                .add_sized(btn_size, egui::Button::new("Abrir proyecto (.pdata)..."))
                                 .clicked()
                             {
-                                self.open_project_dialog();
+                                self.request_or_run_discard(
+                                    PendingDiscardAction::OpenProjectDialog,
+                                    ctx,
+                                );
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("📂  Abrir archivo .pbix / .pbit..."))
+                                .add_sized(btn_size, egui::Button::new("Abrir archivo .pbix / .pbit..."))
                                 .clicked()
                             {
-                                self.open_pbix_dialog();
+                                self.request_or_run_discard(
+                                    PendingDiscardAction::OpenPbixDialog,
+                                    ctx,
+                                );
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("📄  Importar CSV / Texto..."))
+                                .add_sized(btn_size, egui::Button::new("Importar CSV / Texto..."))
                                 .clicked()
                             {
                                 self.open_csv_dialog();
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("📊  Importar libro de Excel..."))
+                                .add_sized(btn_size, egui::Button::new("Importar libro de Excel..."))
                                 .clicked()
                             {
                                 self.open_excel_dialog();
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("🧾  Importar archivo JSON..."))
+                                .add_sized(btn_size, egui::Button::new("Importar archivo JSON..."))
                                 .clicked()
                             {
                                 self.open_json_dialog();
                             }
                             cols[0].add_space(6.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("📝  Especificar datos manualmente..."))
+                                .add_sized(
+                                    btn_size,
+                                    egui::Button::new("Base de datos (SQL)..."),
+                                )
                                 .clicked()
                             {
-                                self.new_blank_project();
-                                self.import_dialog = Some(ImportDialog::open_manual());
+                                self.request_or_run_discard(
+                                    PendingDiscardAction::NewDatabaseFromStart,
+                                    ctx,
+                                );
+                            }
+                            cols[0].add_space(6.0);
+                            if cols[0]
+                                .add_sized(btn_size, egui::Button::new("Especificar datos manualmente..."))
+                                .clicked()
+                            {
+                                self.request_or_run_discard(
+                                    PendingDiscardAction::NewManualFromStart,
+                                    ctx,
+                                );
                             }
                             cols[0].add_space(12.0);
                             cols[0].separator();
                             cols[0].add_space(8.0);
                             if cols[0]
-                                .add_sized(btn_size, egui::Button::new("➡  Continuar donde lo dejé"))
+                                .add_sized(btn_size, egui::Button::new("Continuar donde lo dejé"))
                                 .clicked()
                             {
                                 self.show_start_screen = false;
@@ -1821,11 +2298,17 @@ impl PowerDataApp {
                                     });
                                 if let Some(item) = open_item {
                                     match item.kind {
-                                        RecentKind::Pbix => self.load_pbix_path(&item.path),
+                                        RecentKind::Pbix => self.request_or_run_discard(
+                                            PendingDiscardAction::OpenRecentPbix(item.path),
+                                            ctx,
+                                        ),
                                         RecentKind::Csv => self.open_csv_path(item.path),
                                         RecentKind::Excel => self.open_excel_path(item.path),
                                         RecentKind::Json => self.open_json_path(item.path),
-                                        RecentKind::Project => self.load_project_path(&item.path),
+                                        RecentKind::Project => self.request_or_run_discard(
+                                            PendingDiscardAction::OpenRecentProject(item.path),
+                                            ctx,
+                                        ),
                                     }
                                 }
                             }
@@ -1835,12 +2318,99 @@ impl PowerDataApp {
         });
     }
 
+    fn show_unsaved_warning_modal(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_discard.as_ref() else {
+            return;
+        };
+        let is_close = matches!(action, PendingDiscardAction::CloseApp);
+        let save_label = if is_close {
+            "Guardar y cerrar"
+        } else {
+            "Guardar y continuar"
+        };
+        let discard_label = if is_close {
+            "Cerrar sin guardar"
+        } else {
+            "Descartar cambios"
+        };
+        let detail = if is_close {
+            "Si cierras la ventana ahora, perderás las modificaciones no guardadas."
+        } else {
+            "Si continúas sin guardar, se reemplazará el proyecto actual y perderás las modificaciones no guardadas."
+        };
+        let has_editor = self.query_editor.is_some();
+
+        let mut open = true;
+        let mut choice: Option<u8> = None;
+        egui::Window::new("Cambios sin guardar")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(400.0)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.screen_rect().center())
+            .show(ctx, |ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(217, 155, 38),
+                    egui::RichText::new(format!(
+                        "Hay cambios sin guardar en '{}'.",
+                        self.doc.file_name
+                    ))
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                ui.label(detail);
+                if has_editor {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "También hay cambios pendientes abiertos en el editor de Power Query.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button(save_label).clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button(discard_label).clicked() {
+                        choice = Some(2);
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        choice = Some(0);
+                    }
+                });
+            });
+
+        if !open || choice == Some(0) {
+            self.pending_discard = None;
+            return;
+        }
+        match choice {
+            Some(1) => {
+                if self.save_project_dialog() {
+                    if let Some(act) = self.pending_discard.take() {
+                        self.execute_discard_action(act, ctx);
+                    }
+                }
+            }
+            Some(2) => {
+                if let Some(act) = self.pending_discard.take() {
+                    self.execute_discard_action(act, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn show_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_settings_modal {
             return;
         }
         let mut open = true;
-        egui::Window::new("⚙ Configuración de PowerData")
+        egui::Window::new("Configuración de PowerData")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -1852,8 +2422,8 @@ impl PowerDataApp {
                 ui.add_space(4.0);
                 let prev_theme = self.settings.theme;
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.settings.theme, ThemeMode::Dark, "🌙 Modo oscuro");
-                    ui.radio_value(&mut self.settings.theme, ThemeMode::Light, "☀ Modo claro");
+                    ui.radio_value(&mut self.settings.theme, ThemeMode::Dark, "Modo oscuro");
+                    ui.radio_value(&mut self.settings.theme, ThemeMode::Light, "Modo claro");
                 });
                 if self.settings.theme != prev_theme {
                     self.settings.save();
@@ -1883,10 +2453,59 @@ impl PowerDataApp {
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);
-                egui::CollapsingHeader::new("⌨ Atajos de teclado")
+                ui.label(egui::RichText::new("Formato numérico en visuales").strong());
+                ui.add_space(4.0);
+                let prev_dec = self.settings.visual_decimals;
+                ui.add_enabled_ui(!self.settings.visual_show_all_decimals, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Decimales:");
+                        for d in [0u8, 2, 4, 6] {
+                            let sel = self.settings.visual_decimals == d;
+                            if ui.selectable_label(sel, format!("{d}")).clicked() {
+                                self.settings.visual_decimals = d;
+                            }
+                        }
+                        ui.add(
+                            egui::DragValue::new(&mut self.settings.visual_decimals)
+                                .range(0..=10)
+                                .speed(0.1),
+                        );
+                    });
+                });
+                if self.settings.visual_decimals != prev_dec {
+                    self.settings.save();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.settings.visual_show_all_decimals,
+                        "Mostrar siempre todos los decimales (No recomendado)",
+                    )
+                    .changed()
+                {
+                    self.settings.save();
+                }
+                if self.settings.visual_show_all_decimals {
+                    ui.label(
+                        egui::RichText::new(
+                            "Puede mostrar ruido de punto flotante (p. ej. .0395000004) y desbordar las etiquetas de los gráficos.",
+                        )
+                        .small()
+                        .color(egui::Color32::from_rgb(217, 155, 38)),
+                    );
+                }
+                let sample = 1262979.0395000004;
+                let formatted = format_visual_num_with(sample, self.settings.visual_number_format());
+                ui.label(
+                    egui::RichText::new(format!("Ejemplo: {sample} -> {formatted}")).weak(),
+                );
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Atajos de teclado")
                     .default_open(false)
                     .show(ui, |ui| {
-                        ui.label("Ctrl+1 / 2 / 3 — Cambiar entre Informe, Datos y Modelo");
+                        ui.label("Ctrl+1 / 2 / 3 / 4 — Cambiar entre Informe, Datos, Modelo y DAX");
                         ui.label("Ctrl+S — Guardar proyecto (.pdata)");
                         ui.label("Ctrl+O — Abrir proyecto (.pdata)");
                         ui.label("Ctrl++ / Ctrl+- / Ctrl+0 — Zoom de interfaz");
@@ -1948,7 +2567,7 @@ impl PowerDataApp {
             table_cols.get(tname).cloned().unwrap_or_default()
         };
 
-        egui::Window::new("🔗 Combinar o Anexar consultas")
+        egui::Window::new("Combinar o Anexar consultas")
             .collapsible(false)
             .resizable(false)
             .default_width(440.0)
@@ -1956,8 +2575,8 @@ impl PowerDataApp {
             .default_pos(ctx.screen_rect().center())
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut modal.mode, CombineMode::Merge, "🔗 Combinar (JOIN)");
-                    ui.radio_value(&mut modal.mode, CombineMode::Append, "📚 Anexar (UNION)");
+                    ui.radio_value(&mut modal.mode, CombineMode::Merge, "Combinar (JOIN)");
+                    ui.radio_value(&mut modal.mode, CombineMode::Append, "Anexar (UNION)");
                 });
                 ui.separator();
 
@@ -2038,7 +2657,7 @@ impl PowerDataApp {
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("✔ Crear tabla").clicked() {
+                    if ui.button("Crear tabla").clicked() {
                         let name = if modal.new_name.trim().is_empty() {
                             "TablaCombinada".to_string()
                         } else {
@@ -2130,7 +2749,7 @@ impl PowerDataApp {
     fn render_data_inspector(&mut self, ui: &mut egui::Ui) {
         let btn_size = egui::vec2(ui.available_width(), 34.0);
         if let Some(table) = self.loaded_tables.get(self.active_data_table).cloned() {
-            ui.label(egui::RichText::new(format!("🗂 {}", table.name)).strong().size(15.0));
+            ui.label(egui::RichText::new(&table.name).strong().size(15.0));
             ui.weak(format!(
                 "{} columnas · {} filas",
                 table.column_count(),
@@ -2145,7 +2764,7 @@ impl PowerDataApp {
                 .unwrap_or_else(|| "Columna".into());
 
             if ui
-                .add_sized(btn_size, egui::Button::new("➕ Nueva columna (DAX)"))
+                .add_sized(btn_size, egui::Button::new("+ Nueva columna (DAX)"))
                 .clicked()
             {
                 self.dax_modal = Some(DaxModal {
@@ -2156,11 +2775,12 @@ impl PowerDataApp {
                         table.name
                     ),
                     error: None,
+                    editing_index: None,
                 });
             }
             ui.add_space(4.0);
             if ui
-                .add_sized(btn_size, egui::Button::new("📐 Nueva medida (DAX)"))
+                .add_sized(btn_size, egui::Button::new("Nueva medida (DAX)"))
                 .clicked()
             {
                 self.dax_modal = Some(DaxModal {
@@ -2168,11 +2788,12 @@ impl PowerDataApp {
                     target_table: table.name.clone(),
                     formula: format!("Total {first_col} = SUM({}[{first_col}])", table.name),
                     error: None,
+                    editing_index: None,
                 });
             }
             ui.add_space(4.0);
             if ui
-                .add_sized(btn_size, egui::Button::new("📊 Nueva tabla (DAX)"))
+                .add_sized(btn_size, egui::Button::new("Nueva tabla (DAX)"))
                 .clicked()
             {
                 self.dax_modal = Some(DaxModal {
@@ -2183,6 +2804,7 @@ impl PowerDataApp {
                         table.name, table.name, table.name, table.name
                     ),
                     error: None,
+                    editing_index: None,
                 });
             }
 
@@ -2192,68 +2814,90 @@ impl PowerDataApp {
 
             if let Some(qi) = self.queries.iter().position(|q| q.name == table.name) {
                 if ui
-                    .add_sized(btn_size, egui::Button::new("⚙ Transformar en Power Query"))
+                    .add_sized(btn_size, egui::Button::new("Transformar en Power Query"))
                     .clicked()
                 {
                     self.query_editor = Some(QueryEditor::new(self.queries.clone(), qi));
                 }
                 ui.add_space(4.0);
+            } else if let Some(di) = self.dax_tables.iter().position(|t| t.name == table.name) {
+                if ui
+                    .add_sized(btn_size, egui::Button::new("Editar fórmula DAX"))
+                    .clicked()
+                {
+                    self.open_edit_dax_table(di);
+                }
+                ui.add_space(4.0);
             }
             if ui
-                .add_sized(btn_size, egui::Button::new("💾 Exportar tabla a CSV"))
+                .add_sized(btn_size, egui::Button::new("Exportar tabla a CSV"))
                 .clicked()
             {
                 self.export_table_csv_dialog(self.active_data_table);
             }
 
-            let table_measures: Vec<Measure> = self
+            let table_measures: Vec<(usize, Measure)> = self
                 .measures
                 .iter()
-                .filter(|m| m.table == table.name)
-                .cloned()
+                .enumerate()
+                .filter(|(_, m)| m.table == table.name)
+                .map(|(i, m)| (i, m.clone()))
                 .collect();
             if !table_measures.is_empty() {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.label(egui::RichText::new("Medidas DAX de esta tabla:").strong());
-                let mut remove_name: Option<String> = None;
-                for m in table_measures {
+                let mut remove_idx: Option<usize> = None;
+                let mut edit_idx: Option<usize> = None;
+                for (mi, m) in table_measures {
                     ui.horizontal(|ui| {
-                        ui.label(format!("📐 {}", m.name));
+                        ui.label(format!("[M] {}", m.name))
+                            .on_hover_text(format!("{} = {}", m.name, m.expression));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("🗑").on_hover_text("Eliminar medida").clicked() {
-                                remove_name = Some(m.name.clone());
+                            if ui.small_button("x").on_hover_text("Eliminar medida").clicked() {
+                                remove_idx = Some(mi);
+                            }
+                            if ui.small_button("Editar").on_hover_text("Editar fórmula DAX").clicked() {
+                                edit_idx = Some(mi);
                             }
                         });
                     });
                 }
-                if let Some(rm) = remove_name {
-                    self.measures
-                        .retain(|m| !(m.table == table.name && m.name == rm));
+                if let Some(ei) = edit_idx {
+                    self.open_edit_measure(ei);
+                } else if let Some(rm) = remove_idx {
+                    self.measures.remove(rm);
                 }
             }
         } else {
             ui.weak("Importa un CSV, Excel o JSON para ver las herramientas de tabla.");
             ui.add_space(8.0);
             if ui
-                .add_sized(btn_size, egui::Button::new("📄 Importar CSV..."))
+                .add_sized(btn_size, egui::Button::new("Importar CSV..."))
                 .clicked()
             {
                 self.open_csv_dialog();
             }
             ui.add_space(4.0);
             if ui
-                .add_sized(btn_size, egui::Button::new("📊 Importar Excel..."))
+                .add_sized(btn_size, egui::Button::new("Importar Excel..."))
                 .clicked()
             {
                 self.open_excel_dialog();
             }
             ui.add_space(4.0);
             if ui
-                .add_sized(btn_size, egui::Button::new("🧾 Importar JSON..."))
+                .add_sized(btn_size, egui::Button::new("Importar JSON..."))
                 .clicked()
             {
                 self.open_json_dialog();
+            }
+            ui.add_space(4.0);
+            if ui
+                .add_sized(btn_size, egui::Button::new("Base de datos (SQL)..."))
+                .clicked()
+            {
+                self.import_dialog = Some(ImportDialog::open_database());
             }
         }
     }
@@ -2270,7 +2914,7 @@ impl PowerDataApp {
         if ui
             .add_enabled(
                 field_tables.len() >= 2,
-                egui::Button::new("🔗 + Nueva relación").min_size(btn_size),
+                egui::Button::new("+ Nueva relación").min_size(btn_size),
             )
             .clicked()
         {
@@ -2279,6 +2923,7 @@ impl PowerDataApp {
             let t1 = field_tables[1].name.clone();
             let c1 = field_tables[1].columns.first().cloned().unwrap_or_default();
             self.model_state.new_rel_modal = Some(ui::model_view::NewRelModal {
+                editing_index: None,
                 from_table: t0,
                 from_col: c0,
                 to_table: t1,
@@ -2288,14 +2933,14 @@ impl PowerDataApp {
         }
         ui.add_space(4.0);
         if ui
-            .add_sized(btn_size, egui::Button::new("🔀 Auto-ordenar diagrama"))
+            .add_sized(btn_size, egui::Button::new("Auto-ordenar diagrama"))
             .clicked()
         {
             self.model_state.positions.clear();
         }
         ui.add_space(4.0);
         if ui
-            .add_sized(btn_size, egui::Button::new("📊 Nueva tabla calculada (DAX)"))
+            .add_sized(btn_size, egui::Button::new("Nueva tabla calculada (DAX)"))
             .clicked()
         {
             self.dax_modal = Some(DaxModal {
@@ -2303,6 +2948,7 @@ impl PowerDataApp {
                 target_table: String::new(),
                 formula: "Calendario = CALENDAR(DATE(2024,1,1), DATE(2024,12,31))".into(),
                 error: None,
+                editing_index: None,
             });
         }
 
@@ -2315,6 +2961,7 @@ impl PowerDataApp {
             ui.weak("No hay relaciones.\nCrea una con 'Nueva relación' o haz clic derecho en una tabla del diagrama.");
         } else {
             let mut remove_idx: Option<usize> = None;
+            let mut edit_idx: Option<usize> = None;
             egui::ScrollArea::vertical()
                 .id_salt("rels_inspector_scroll")
                 .show(ui, |ui| {
@@ -2324,7 +2971,7 @@ impl PowerDataApp {
                                 ui.vertical(|ui| {
                                     ui.label(
                                         egui::RichText::new(format!(
-                                            "{}.{} → {}.{}",
+                                            "{}.{} -> {}.{}",
                                             rel.from_table, rel.from_col, rel.to_table, rel.to_col
                                         ))
                                         .strong(),
@@ -2335,11 +2982,18 @@ impl PowerDataApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if ui
-                                            .button("🗑")
+                                            .small_button("x")
                                             .on_hover_text("Eliminar relación")
                                             .clicked()
                                         {
                                             remove_idx = Some(i);
+                                        }
+                                        if ui
+                                            .small_button("Editar")
+                                            .on_hover_text("Editar relación")
+                                            .clicked()
+                                        {
+                                            edit_idx = Some(i);
                                         }
                                     },
                                 );
@@ -2347,7 +3001,18 @@ impl PowerDataApp {
                         });
                     }
                 });
-            if let Some(i) = remove_idx {
+            if let Some(i) = edit_idx {
+                if let Some(rel) = self.model_state.relationships.get(i).cloned() {
+                    self.model_state.new_rel_modal = Some(ui::model_view::NewRelModal {
+                        editing_index: Some(i),
+                        from_table: rel.from_table,
+                        from_col: rel.from_col,
+                        to_table: rel.to_table,
+                        to_col: rel.to_col,
+                        cardinality: rel.cardinality,
+                    });
+                }
+            } else if let Some(i) = remove_idx {
                 self.model_state.relationships.remove(i);
             }
         }
@@ -2355,6 +3020,8 @@ impl PowerDataApp {
 
     fn render_visual_inspector(&mut self, ui: &mut egui::Ui, field_tables: &[DataTable]) {
         let mut delete_id: Option<String> = None;
+        let mut duplicate_id: Option<String> = None;
+        let mut edit_measure_idx: Option<usize> = None;
         let has_selection = self.selected_visual.is_some();
         let numeric_cols: std::collections::HashSet<String> = self
             .loaded_tables
@@ -2405,22 +3072,33 @@ impl PowerDataApp {
                     return;
                 }
 
+                let page_dims = self
+                    .doc
+                    .pages
+                    .get(self.active_page)
+                    .map(|p| (p.width, p.height))
+                    .unwrap_or((1280.0, 720.0));
                 if let Some(v) = self.doc.pages.get_mut(self.active_page).and_then(|p| {
                     self.selected_visual
                         .as_ref()
                         .and_then(|id| p.visuals.iter_mut().find(|v| &v.id == id))
                 }) {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Propiedades del visual").strong().size(14.5));
+                        ui.label(egui::RichText::new("Propiedades").strong().size(14.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_sized(
-                                    egui::vec2(126.0, 28.0),
-                                    egui::Button::new("🗑 Eliminar visual"),
-                                )
+                                .small_button("Eliminar")
+                                .on_hover_text("Eliminar visual (Supr)")
                                 .clicked()
                             {
                                 delete_id = Some(v.id.clone());
+                            }
+                            if ui
+                                .small_button("Duplicar")
+                                .on_hover_text("Crear copia de este visual")
+                                .clicked()
+                            {
+                                duplicate_id = Some(v.id.clone());
                             }
                         });
                     });
@@ -2474,7 +3152,7 @@ impl PowerDataApp {
                             ui.label(egui::RichText::new("Eje Y / Valores").strong().size(13.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if !field_tables.is_empty() {
-                                    ui.menu_button("➕ Agregar", |ui| {
+                                    ui.menu_button("+ Agregar", |ui| {
                                         field_picker_menu(ui, field_tables, |qref| {
                                             let default_agg = if numeric_cols.contains(&qref)
                                                 || measure_refs.contains(&qref)
@@ -2502,14 +3180,28 @@ impl PowerDataApp {
                                     ui.label(egui::RichText::new(short).strong().size(12.5))
                                         .on_hover_text(qref.as_str());
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        egui::ComboBox::from_id_salt(("agg", i))
-                                            .width(86.0)
-                                            .selected_text(func.label())
-                                            .show_ui(ui, |ui| {
-                                                for a in AggFunc::ALL {
-                                                    ui.selectable_value(func, a, a.label());
-                                                }
-                                            });
+                                        if measure_refs.contains(qref.as_str()) {
+                                            if ui
+                                                .small_button("Editar")
+                                                .on_hover_text("Editar fórmula de esta medida DAX")
+                                                .clicked()
+                                            {
+                                                edit_measure_idx = self
+                                                    .measures
+                                                    .iter()
+                                                    .position(|m| format!("{}.{}", m.table, m.name) == *qref);
+                                            }
+                                            ui.weak("DAX");
+                                        } else {
+                                            egui::ComboBox::from_id_salt(("agg", i))
+                                                .width(86.0)
+                                                .selected_text(func.label())
+                                                .show_ui(ui, |ui| {
+                                                    for a in AggFunc::ALL {
+                                                        ui.selectable_value(func, a, a.label());
+                                                    }
+                                                });
+                                        }
                                     });
                                 });
                             }
@@ -2542,11 +3234,21 @@ impl PowerDataApp {
 
                     // Formatting
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new("🎨 Dar formato")
+                    egui::CollapsingHeader::new("Dar formato")
                         .default_open(false)
                         .show(ui, |ui| {
                             ui.checkbox(&mut v.format.show_title, "Mostrar título");
                             ui.checkbox(&mut v.format.show_labels, "Mostrar etiquetas de datos");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("X:");
+                                ui.add(egui::DragValue::new(&mut v.x).range(0.0..=page_dims.0).speed(2.0));
+                                ui.label("Y:");
+                                ui.add(egui::DragValue::new(&mut v.y).range(0.0..=page_dims.1).speed(2.0));
+                                ui.label("Ancho:");
+                                ui.add(egui::DragValue::new(&mut v.width).range(120.0..=page_dims.0).speed(2.0));
+                                ui.label("Alto:");
+                                ui.add(egui::DragValue::new(&mut v.height).range(70.0..=page_dims.1).speed(2.0));
+                            });
                             ui.horizontal(|ui| {
                                 ui.label("Color:");
                                 for rgb in [
@@ -2570,7 +3272,7 @@ impl PowerDataApp {
                         });
 
                     ui.add_space(6.0);
-                    egui::CollapsingHeader::new("➕ Agregar otro visual")
+                    egui::CollapsingHeader::new("+ Agregar otro visual")
                         .default_open(false)
                         .show(ui, |ui| {
                             let tile_w = ((ui.available_width() - 8.0) / 2.0).max(105.0);
@@ -2603,6 +3305,22 @@ impl PowerDataApp {
                 page.visuals.retain(|v| v.id != id);
             }
             self.selected_visual = None;
+        } else if let Some(id) = duplicate_id {
+            if let Some(page) = self.doc.pages.get_mut(self.active_page) {
+                if let Some(src) = page.visuals.iter().find(|v| v.id == id).cloned() {
+                    let mut copy = src;
+                    copy.id = format!("custom_{}", self.next_visual_seq);
+                    self.next_visual_seq += 1;
+                    copy.x = (copy.x + 24.0).clamp(0.0, (page.width - copy.width).max(0.0));
+                    copy.y = (copy.y + 24.0).clamp(0.0, (page.height - copy.height).max(0.0));
+                    let new_id = copy.id.clone();
+                    page.visuals.push(copy);
+                    self.selected_visual = Some(new_id);
+                }
+            }
+        }
+        if let Some(mi) = edit_measure_idx {
+            self.open_edit_measure(mi);
         }
     }
 
@@ -2672,6 +3390,7 @@ impl PowerDataApp {
                 &self.measures,
                 &self.model_state.relationships,
                 &mut self.active_filters,
+                self.settings.visual_number_format(),
             );
 
             // 3. Register corner resize handle LAST (topmost!) so dragging the bottom-right
@@ -2731,13 +3450,16 @@ impl PowerDataApp {
             ui.label("Aún no has cargado tablas de datos (CSV, Excel o manuales).");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("📄 Importar CSV...").clicked() {
+                if ui.button("Importar CSV...").clicked() {
                     self.open_csv_dialog();
                 }
-                if ui.button("📊 Importar Excel...").clicked() {
+                if ui.button("Importar Excel...").clicked() {
                     self.open_excel_dialog();
                 }
-                if ui.button("📝 Especificar datos...").clicked() {
+                if ui.button("Base de datos (SQL)...").clicked() {
+                    self.import_dialog = Some(ImportDialog::open_database());
+                }
+                if ui.button("Especificar datos...").clicked() {
                     self.import_dialog = Some(ImportDialog::open_manual());
                 }
             });
@@ -2766,7 +3488,7 @@ impl PowerDataApp {
             ui.separator();
             for (i, t) in self.loaded_tables.iter().enumerate() {
                 let active = i == self.active_data_table;
-                let mut rt = egui::RichText::new(format!("🗂 {}", t.name)).size(13.0);
+                let mut rt = egui::RichText::new(&t.name).size(13.0);
                 if active {
                     rt = rt.strong().color(self.selected_text_color());
                 }
@@ -2782,10 +3504,10 @@ impl PowerDataApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("💾 Exportar CSV...").clicked() {
+                if ui.button("Exportar CSV...").clicked() {
                     self.export_table_csv_dialog(self.active_data_table);
                 }
-                if ui.button("⚙ Transformar datos").clicked() {
+                if ui.button("Transformar datos").clicked() {
                     self.query_editor = Some(QueryEditor::new(
                         self.queries.clone(),
                         self.active_data_table,
@@ -2803,6 +3525,260 @@ impl PowerDataApp {
         }
     }
 
+    fn render_dax_inspector(&mut self, ui: &mut egui::Ui) {
+        let btn_size = egui::vec2(ui.available_width(), 28.0);
+        ui.checkbox(&mut self.show_dax_reference, "Mostrar referencia rápida");
+        ui.add_space(6.0);
+        ui.separator();
+
+        ui.label(egui::RichText::new("Medidas del modelo").strong());
+        if ui.add_sized(btn_size, egui::Button::new("+ Nueva medida DAX")).clicked() {
+            let tname = field_tables_first(&self.loaded_tables, &self.doc.tables);
+            self.dax_modal = Some(DaxModal {
+                kind: DaxKind::Measure,
+                target_table: tname.clone(),
+                formula: format!("Total = SUM({tname}[Columna])"),
+                error: None,
+                editing_index: None,
+            });
+        }
+        if self.measures.is_empty() {
+            ui.weak("No hay medidas creadas.");
+        } else {
+            let mut edit_mi: Option<usize> = None;
+            let mut del_mi: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("dax_insp_measures")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for (i, m) in self.measures.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("[M] {}.{}", m.table, m.name))
+                                .on_hover_text(format!("{} = {}", m.name, m.expression));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("x").on_hover_text("Eliminar medida").clicked() {
+                                    del_mi = Some(i);
+                                }
+                                if ui.small_button("Editar").clicked() {
+                                    edit_mi = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+            if let Some(i) = edit_mi {
+                self.open_edit_measure(i);
+            } else if let Some(i) = del_mi {
+                self.measures.remove(i);
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(egui::RichText::new("Consultas DAX guardadas").strong());
+        if self.saved_dax_queries.is_empty() {
+            ui.weak("Guarda consultas desde la barra superior para reutilizarlas o editarlas.");
+        } else {
+            let mut load_qi: Option<usize> = None;
+            let mut del_qi: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("dax_insp_queries")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (i, q) in self.saved_dax_queries.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let active = self.active_dax_query_idx == Some(i);
+                            if ui
+                                .selectable_label(active, &q.name)
+                                .on_hover_text(&q.query)
+                                .clicked()
+                            {
+                                load_qi = Some(i);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("x").on_hover_text("Eliminar consulta").clicked() {
+                                    del_qi = Some(i);
+                                }
+                            });
+                        });
+                    }
+                });
+            if let Some(i) = load_qi {
+                self.active_dax_query_idx = Some(i);
+                self.dax_query_name = self.saved_dax_queries[i].name.clone();
+                self.dax_query_text = self.saved_dax_queries[i].query.clone();
+            } else if let Some(i) = del_qi {
+                self.saved_dax_queries.remove(i);
+                if self.active_dax_query_idx == Some(i) {
+                    self.active_dax_query_idx = None;
+                } else if let Some(active) = self.active_dax_query_idx {
+                    if active > i {
+                        self.active_dax_query_idx = Some(active - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_dax_view(&mut self, ui: &mut egui::Ui) {
+        let mut run_now = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::Enter));
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Consultas DAX");
+            ui.separator();
+            ui.add(
+                egui::TextEdit::singleline(&mut self.dax_query_name)
+                    .hint_text("Nombre consulta")
+                    .desired_width(130.0),
+            );
+            if ui.button("Guardar consulta").clicked() {
+                let name = if self.dax_query_name.trim().is_empty() {
+                    format!("Consulta {}", self.saved_dax_queries.len() + 1)
+                } else {
+                    self.dax_query_name.trim().to_string()
+                };
+                self.dax_query_name = name.clone();
+                if let Some(idx) = self.active_dax_query_idx {
+                    if let Some(slot) = self.saved_dax_queries.get_mut(idx) {
+                        slot.name = name;
+                        slot.query = self.dax_query_text.clone();
+                    }
+                } else {
+                    self.saved_dax_queries.push(SavedDaxQuery {
+                        name,
+                        query: self.dax_query_text.clone(),
+                    });
+                    self.active_dax_query_idx = Some(self.saved_dax_queries.len() - 1);
+                }
+            }
+            if ui.button("+ Nueva").clicked() {
+                self.active_dax_query_idx = None;
+                self.dax_query_name = format!("Consulta {}", self.saved_dax_queries.len() + 1);
+                self.dax_query_text = "EVALUATE\n".into();
+                self.dax_query_result = None;
+            }
+            if ui.button("Ejecutar (Ctrl+Enter)").clicked() {
+                run_now = true;
+            }
+            ui.menu_button("Plantillas", |ui| {
+                let first_t = self
+                    .loaded_tables
+                    .first()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| "Tabla".into());
+                let first_c = self.first_col_of(&first_t);
+                if ui.button("Tabla completa").clicked() {
+                    self.dax_query_text = format!("EVALUATE\n{first_t}");
+                    ui.close_menu();
+                }
+                if ui.button("TOPN (Primeras 10 filas)").clicked() {
+                    self.dax_query_text =
+                        format!("EVALUATE\nTOPN(10, {first_t}, {first_t}[{first_c}])");
+                    ui.close_menu();
+                }
+                if ui.button("SUMMARIZE (Agrupación)").clicked() {
+                    self.dax_query_text = format!(
+                        "EVALUATE\nSUMMARIZE({first_t}, {first_t}[{first_c}], \"Filas\", COUNTROWS({first_t}))\nORDER BY Filas DESC"
+                    );
+                    ui.close_menu();
+                }
+                if ui.button("DEFINE MEASURE + EVALUATE").clicked() {
+                    self.dax_query_text = format!(
+                        "DEFINE\n    MEASURE {first_t}[TotalFilas] = COUNTROWS({first_t})\nEVALUATE\nROW(\"TotalFilas\", [TotalFilas])"
+                    );
+                    ui.close_menu();
+                }
+                if ui.button("CALENDARAUTO()").clicked() {
+                    self.dax_query_text = "EVALUATE\nCALENDARAUTO()".into();
+                    ui.close_menu();
+                }
+            });
+            if let Some(Ok(tbl)) = &self.dax_query_result {
+                if ui.button("Exportar CSV...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("resultado_dax.csv")
+                        .add_filter("CSV", &["csv"])
+                        .save_file()
+                    {
+                        match tbl.to_csv().and_then(|csv| {
+                            std::fs::write(&path, csv)
+                                .map_err(|e| format!("Error guardando CSV: {e}"))
+                        }) {
+                            Ok(()) => self.status_error = None,
+                            Err(e) => self.status_error = Some(e),
+                        }
+                    }
+                }
+            }
+            ui.toggle_value(&mut self.show_dax_reference, "Referencia DAX");
+        });
+        ui.separator();
+
+        if run_now {
+            self.dax_query_result = Some(eval_dax_query(
+                &self.loaded_tables,
+                &self.measures,
+                &self.model_state.relationships,
+                &self.dax_query_text,
+            ));
+        }
+
+        let show_ref = self.show_dax_reference;
+        if show_ref {
+            egui::SidePanel::right("dax_ref_panel")
+                .default_width(270.0)
+                .min_width(200.0)
+                .show_inside(ui, |ui| {
+                    ui.strong("Referencia rápida DAX");
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("dax_ref_scroll")
+                        .show(ui, |ui| {
+                            let mut last_cat = "";
+                            for &(cat, sig, desc) in DAX_REFERENCE {
+                                if cat != last_cat {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(cat).strong());
+                                    last_cat = cat;
+                                }
+                                if ui.small_button(sig).on_hover_text(desc).clicked() {
+                                    self.dax_query_text.push_str(sig);
+                                }
+                            }
+                        });
+                });
+        }
+
+        egui::ScrollArea::vertical()
+            .id_salt("dax_editor_scroll")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.dax_query_text)
+                        .code_editor()
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                );
+            });
+        ui.separator();
+
+        match &self.dax_query_result {
+            Some(Ok(tbl)) => {
+                ui.weak(format!(
+                    "Resultado: {} columnas, {} filas",
+                    tbl.column_count(),
+                    tbl.row_count()
+                ));
+                render_table_grid(ui, tbl, None, false);
+            }
+            Some(Err(e)) => {
+                ui.colored_label(err_color(ui), format!("Error DAX: {e}"));
+            }
+            None => {
+                ui.weak("Pulsa 'Ejecutar (Ctrl+Enter)' para evaluar la consulta DAX sobre el modelo actual.");
+            }
+        }
+    }
+
     fn render_model_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if let Some(action) = render_model_diagram(
             ui,
@@ -2815,13 +3791,13 @@ impl PowerDataApp {
         ) {
             match action {
                 ModelAction::NewMeasure(tname) => {
-                    let first_col = self
-                        .first_col_of(&tname);
+                    let first_col = self.first_col_of(&tname);
                     self.dax_modal = Some(DaxModal {
                         kind: DaxKind::Measure,
                         target_table: tname.clone(),
                         formula: format!("Total {first_col} = SUM({tname}[{first_col}])"),
                         error: None,
+                        editing_index: None,
                     });
                 }
                 ModelAction::NewColumn(tname) => {
@@ -2833,6 +3809,7 @@ impl PowerDataApp {
                             "NuevaColumna = IF({tname}[{first_col}] <> BLANK(), \"OK\", \"Vacío\")"
                         ),
                         error: None,
+                        editing_index: None,
                     });
                 }
                 ModelAction::NewTable(tname) => {
@@ -2844,6 +3821,7 @@ impl PowerDataApp {
                             "Resumen_{tname} = SUMMARIZE({tname}, {tname}[{first_col}], \"Conteo\", COUNTROWS({tname}))"
                         ),
                         error: None,
+                        editing_index: None,
                     });
                 }
                 ModelAction::ViewData(tname) => {
@@ -2855,18 +3833,25 @@ impl PowerDataApp {
                 ModelAction::EditQuery(tname) => {
                     if let Some(qi) = self.queries.iter().position(|q| q.name == tname) {
                         self.query_editor = Some(QueryEditor::new(self.queries.clone(), qi));
+                    } else if let Some(di) = self.dax_tables.iter().position(|t| t.name == tname) {
+                        self.open_edit_dax_table(di);
                     } else {
                         self.status_error = Some(format!(
-                            "'{tname}' es una tabla calculada DAX (no una consulta Power Query)."
+                            "No se encontró consulta ni fórmula editable para '{tname}'."
                         ));
                     }
                 }
                 ModelAction::RefreshQuery(tname) => {
                     if let Some(qi) = self.queries.iter().position(|q| q.name == tname) {
-                        if let Some(q) = self.queries.get_mut(qi) {
-                            let _ = q.refresh();
-                        }
+                        let refresh_err = self.queries.get_mut(qi).and_then(|q| {
+                            q.refresh()
+                                .err()
+                                .map(|e| format!("Error al actualizar '{}': {e}", q.name))
+                        });
                         self.apply_queries();
+                        if let Some(e) = refresh_err {
+                            self.status_error = Some(e);
+                        }
                     }
                 }
                 ModelAction::ExportCsv(tname) => {
@@ -2899,17 +3884,54 @@ impl PowerDataApp {
             .unwrap_or_else(|| "Columna".into())
     }
 
+    fn open_edit_measure(&mut self, idx: usize) {
+        if let Some(m) = self.measures.get(idx).cloned() {
+            self.dax_modal = Some(DaxModal {
+                kind: DaxKind::Measure,
+                target_table: m.table,
+                formula: format!("{} = {}", m.name, m.expression),
+                error: None,
+                editing_index: Some(idx),
+            });
+        }
+    }
+
+    fn open_edit_dax_table(&mut self, idx: usize) {
+        if let Some(t) = self.dax_tables.get(idx).cloned() {
+            let formula = self
+                .dax_table_formulas
+                .get(&t.name)
+                .cloned()
+                .unwrap_or_else(|| format!("{} = {}", t.name, t.name));
+            self.dax_modal = Some(DaxModal {
+                kind: DaxKind::Table,
+                target_table: t.name,
+                formula,
+                error: None,
+                editing_index: Some(idx),
+            });
+        }
+    }
+
+    fn rename_field_references(&mut self, old_qref: &str, new_qref: &str) {
+        rename_field_references_in_pages(&mut self.doc.pages, old_qref, new_qref);
+    }
+
     fn show_dax_modal(&mut self, ctx: &egui::Context) {
         let Some(mut modal) = self.dax_modal.take() else {
             return;
         };
         let mut keep_open = true;
-        let title = match modal.kind {
-            DaxKind::Measure => format!("Nueva medida DAX — {}", modal.target_table),
-            DaxKind::Column => format!("Nueva columna calculada DAX — {}", modal.target_table),
-            DaxKind::Table => "Nueva tabla calculada DAX".to_string(),
+        let is_edit = modal.editing_index.is_some();
+        let title = match (modal.kind, is_edit) {
+            (DaxKind::Measure, true) => format!("Editar medida DAX — {}", modal.target_table),
+            (DaxKind::Measure, false) => format!("Nueva medida DAX — {}", modal.target_table),
+            (DaxKind::Column, _) => format!("Nueva columna calculada DAX — {}", modal.target_table),
+            (DaxKind::Table, true) => "Editar tabla calculada DAX".to_string(),
+            (DaxKind::Table, false) => "Nueva tabla calculada DAX".to_string(),
         };
 
+        let table_names: Vec<String> = self.loaded_tables.iter().map(|t| t.name.clone()).collect();
         egui::Window::new(title)
             .collapsible(false)
             .resizable(true)
@@ -2917,6 +3939,15 @@ impl PowerDataApp {
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.screen_rect().center())
             .show(ctx, |ui| {
+                if matches!(modal.kind, DaxKind::Measure) && !table_names.is_empty() {
+                    egui::ComboBox::from_label("Tabla destino")
+                        .selected_text(&modal.target_table)
+                        .show_ui(ui, |ui| {
+                            for tn in &table_names {
+                                ui.selectable_value(&mut modal.target_table, tn.clone(), tn);
+                            }
+                        });
+                }
                 ui.label("Fórmula DAX (Nombre = Expresión):");
                 ui.add(
                     egui::TextEdit::multiline(&mut modal.formula)
@@ -2937,17 +3968,31 @@ impl PowerDataApp {
                     }
                 });
                 ui.separator();
+                let ok_lbl = if is_edit { "Guardar cambios" } else { "Aplicar" };
                 ui.horizontal(|ui| {
-                    if ui.button("✔ Aplicar").clicked() {
+                    if ui.button(ok_lbl).clicked() {
                         match modal.kind {
                             DaxKind::Measure => match split_assignment(&modal.formula) {
                                 Ok((name, expr_src)) => match parse_dax(&expr_src) {
                                     Ok(_) => {
-                                        self.measures.push(Measure {
-                                            table: modal.target_table.clone(),
-                                            name,
-                                            expression: expr_src,
-                                        });
+                                        if let Some(idx) = modal.editing_index {
+                                            if let Some(existing) = self.measures.get_mut(idx) {
+                                                let old_qref = format!("{}.{}", existing.table, existing.name);
+                                                let new_qref = format!("{}.{}", modal.target_table, name);
+                                                existing.table = modal.target_table.clone();
+                                                existing.name = name;
+                                                existing.expression = expr_src;
+                                                if old_qref != new_qref {
+                                                    self.rename_field_references(&old_qref, &new_qref);
+                                                }
+                                            }
+                                        } else {
+                                            self.measures.push(Measure {
+                                                table: modal.target_table.clone(),
+                                                name,
+                                                expression: expr_src,
+                                            });
+                                        }
                                         keep_open = false;
                                     }
                                     Err(e) => modal.error = Some(e),
@@ -2975,7 +4020,7 @@ impl PowerDataApp {
                                     }
                                 } else {
                                     modal.error = Some(
-                                        "Esta tabla no tiene datos cargados en memoria (importa un CSV o Excel primero).".into(),
+                                        "Esta tabla no tiene datos cargados en memoria (importa un archivo o BD primero).".into(),
                                     );
                                 }
                             }
@@ -2987,9 +4032,24 @@ impl PowerDataApp {
                                     &modal.formula,
                                 ) {
                                     Ok(new_table) => {
-                                        self.dax_tables.push(new_table);
+                                        let new_name = new_table.name.clone();
+                                        if let Some(idx) = modal.editing_index {
+                                            if let Some(slot) = self.dax_tables.get_mut(idx) {
+                                                let old_name = slot.name.clone();
+                                                self.dax_table_formulas.remove(&old_name);
+                                                *slot = new_table;
+                                                self.dax_table_formulas
+                                                    .insert(new_name, modal.formula.clone());
+                                            }
+                                        } else {
+                                            self.dax_table_formulas
+                                                .insert(new_name, modal.formula.clone());
+                                            self.dax_tables.push(new_table);
+                                        }
                                         self.apply_queries();
-                                        if !self.loaded_tables.is_empty() {
+                                        if modal.editing_index.is_none()
+                                            && !self.loaded_tables.is_empty()
+                                        {
                                             self.active_data_table = self.loaded_tables.len() - 1;
                                             self.view_mode = ViewMode::Data;
                                         }
@@ -3008,6 +4068,34 @@ impl PowerDataApp {
 
         if keep_open {
             self.dax_modal = Some(modal);
+        }
+    }
+}
+
+fn rename_field_references_in_pages(pages: &mut [ReportPage], old_qref: &str, new_qref: &str) {
+    for p in pages {
+        for v in &mut p.visuals {
+            if v.bindings.x_axis.as_deref() == Some(old_qref) {
+                v.bindings.x_axis = Some(new_qref.to_string());
+            }
+            if v.bindings.legend.as_deref() == Some(old_qref) {
+                v.bindings.legend = Some(new_qref.to_string());
+            }
+            for (f, _) in &mut v.bindings.y_axis {
+                if f == old_qref {
+                    *f = new_qref.to_string();
+                }
+            }
+            for f in &mut v.bindings.rows {
+                if f == old_qref {
+                    *f = new_qref.to_string();
+                }
+            }
+            for f in &mut v.bindings.columns {
+                if f == old_qref {
+                    *f = new_qref.to_string();
+                }
+            }
         }
     }
 }
@@ -3052,7 +4140,7 @@ fn role_single_picker(
             ui.label(egui::RichText::new(label).strong().size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !field_tables.is_empty() {
-                    ui.menu_button("➕ Asignar", |ui| {
+                    ui.menu_button("+ Asignar", |ui| {
                         field_picker_menu(ui, field_tables, |qref| *slot = Some(qref));
                     });
                 }
@@ -3085,7 +4173,7 @@ fn role_multi_picker(
             ui.label(egui::RichText::new(label).strong().size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !field_tables.is_empty() {
-                    ui.menu_button("➕ Agregar", |ui| {
+                    ui.menu_button("+ Agregar", |ui| {
                         field_picker_menu(ui, field_tables, |qref| {
                             if !slots.contains(&qref) {
                                 slots.push(qref);
@@ -3217,4 +4305,148 @@ fn str_array(v: Option<&serde_json::Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn resolve_canonical_table_col(
+    queries: &[Query],
+    loaded_tables: &[Table],
+    tname: &str,
+    col: &str,
+) -> Option<(String, String)> {
+    if let Some(q) = queries.iter().find(|q| q.name.eq_ignore_ascii_case(tname)) {
+        if let Some(c) = q.base.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)) {
+            return Some((q.name.clone(), c.name.clone()));
+        }
+    }
+    if let Some(t) = loaded_tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(tname))
+    {
+        if let Some(c) = t.columns.iter().find(|c| c.name.eq_ignore_ascii_case(col)) {
+            return Some((t.name.clone(), c.name.clone()));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::value::DataType;
+
+    #[test]
+    fn canonicalizes_case_mismatched_fk_names() {
+        let pedidos = Table::new(
+            "Pedidos",
+            vec![Column::new("IdCliente", DataType::Integer, vec![])],
+        );
+        let clientes = Table::new(
+            "Clientes",
+            vec![Column::new("IdCliente", DataType::Integer, vec![])],
+        );
+        let queries = vec![
+            Query::new(
+                "Pedidos",
+                SourceSpec::Manual {
+                    text: String::new(),
+                },
+                pedidos,
+                vec![],
+            ),
+            Query::new(
+                "Clientes",
+                SourceSpec::Manual {
+                    text: String::new(),
+                },
+                clientes,
+                vec![],
+            ),
+        ];
+
+        assert_eq!(
+            resolve_canonical_table_col(&queries, &[], "pedidos", "idcliente"),
+            Some(("Pedidos".into(), "IdCliente".into()))
+        );
+        assert_eq!(
+            resolve_canonical_table_col(&queries, &[], "clientes", "idcliente"),
+            Some(("Clientes".into(), "IdCliente".into()))
+        );
+        assert_eq!(
+            resolve_canonical_table_col(&queries, &[], "pedidos", "no_existe"),
+            None
+        );
+    }
+
+    #[test]
+    fn renaming_measure_updates_visual_bindings() {
+        let mut pages = vec![ReportPage {
+            name: "p1".into(),
+            display_name: "Página 1".into(),
+            width: 1280.0,
+            height: 720.0,
+            visuals: vec![VisualContainer {
+                id: "v1".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 300.0,
+                height: 200.0,
+                visual_type: "clusteredColumnChart".into(),
+                title: None,
+                fields: vec![],
+                bindings: VisualBindings {
+                    x_axis: Some("Categorias.Nombre".into()),
+                    y_axis: vec![("Detalles.Total Ventas".into(), AggFunc::Sum)],
+                    legend: Some("Detalles.Total Ventas".into()),
+                    rows: vec!["Detalles.Total Ventas".into()],
+                    columns: vec!["Detalles.Total Ventas".into()],
+                },
+                format: Default::default(),
+            }],
+        }];
+        rename_field_references_in_pages(
+            &mut pages,
+            "Detalles.Total Ventas",
+            "Pedidos.Ventas Netas",
+        );
+        let b = &pages[0].visuals[0].bindings;
+        assert_eq!(b.x_axis.as_deref(), Some("Categorias.Nombre"));
+        assert_eq!(b.y_axis[0].0, "Pedidos.Ventas Netas");
+        assert_eq!(b.legend.as_deref(), Some("Pedidos.Ventas Netas"));
+        assert_eq!(b.rows, vec!["Pedidos.Ventas Netas"]);
+        assert_eq!(b.columns, vec!["Pedidos.Ventas Netas"]);
+    }
+
+    #[test]
+    fn dirty_state_tracks_unsaved_edits_and_resets_on_clean() {
+        let mut app = PowerDataApp::new();
+        assert!(!app.is_dirty());
+
+        app.doc.pages[0].display_name = "Resumen Editado".into();
+        assert!(app.is_dirty());
+
+        app.mark_clean();
+        assert!(!app.is_dirty());
+
+        app.measures.push(Measure {
+            table: "Ventas".into(),
+            name: "Total".into(),
+            expression: "SUM(Ventas[Monto])".into(),
+        });
+        assert!(app.is_dirty());
+
+        app.mark_clean();
+        assert!(!app.is_dirty());
+
+        app.model_state.relationships.push(Relationship {
+            from_table: "Ventas".into(),
+            from_col: "IdProd".into(),
+            to_table: "Productos".into(),
+            to_col: "IdProd".into(),
+            cardinality: Cardinality::ManyToOne,
+        });
+        assert!(app.is_dirty());
+
+        app.mark_clean();
+        assert!(!app.is_dirty());
+    }
 }

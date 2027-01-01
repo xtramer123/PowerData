@@ -13,9 +13,11 @@ pub struct ModelDiagramState {
     pub relationships: Vec<Relationship>,
     pub new_rel_modal: Option<NewRelModal>,
     pub show_pbix_internals: bool,
+    pub detect_feedback: Option<String>,
 }
 
 pub struct NewRelModal {
+    pub editing_index: Option<usize>,
     pub from_table: String,
     pub from_col: String,
     pub to_table: String,
@@ -53,6 +55,7 @@ impl ModelDiagramState {
             ],
             new_rel_modal: None,
             show_pbix_internals: false,
+            detect_feedback: None,
         }
     }
 }
@@ -111,7 +114,7 @@ pub fn render_model_diagram(
         ui.heading("Vista de Modelo (Diagrama ER)");
         ui.separator();
         if ui
-            .add_enabled(tables.len() >= 2, egui::Button::new("🔗 + Nueva relación"))
+            .add_enabled(tables.len() >= 2, egui::Button::new("+ Nueva relación"))
             .clicked()
         {
             let t0 = tables[0].name.to_string();
@@ -127,6 +130,7 @@ pub fn render_model_diagram(
                 .map(|c| c.0.clone())
                 .unwrap_or_default();
             state.new_rel_modal = Some(NewRelModal {
+                editing_index: None,
                 from_table: t0,
                 from_col: c0,
                 to_table: t1,
@@ -134,19 +138,50 @@ pub fn render_model_diagram(
                 cardinality: Cardinality::ManyToOne,
             });
         }
-        if ui.button("📐 Auto-ordenar").clicked() {
+        if ui
+            .add_enabled(
+                loaded_tables.len() >= 2,
+                egui::Button::new("Autodetectar relaciones"),
+            )
+            .clicked()
+        {
+            let found =
+                crate::data::table::auto_detect_relationships(loaded_tables, &state.relationships);
+            let count = found.len();
+            state.relationships.extend(found);
+            state.detect_feedback = Some(if count > 0 {
+                format!("Se detectaron {count} relaciones nuevas.")
+            } else {
+                "No se encontraron relaciones nuevas por nombre y clave única.".to_string()
+            });
+        }
+        if ui.button("Auto-ordenar").clicked() {
             state.positions.clear();
         }
         ui.checkbox(&mut state.show_pbix_internals, "Ver estructura ZIP del PBIX");
     });
     ui.separator();
 
+    let mut clear_detect_feedback = false;
+    if let Some(msg) = &state.detect_feedback {
+        ui.horizontal(|ui| {
+            ui.label(msg);
+            if ui.small_button("x").clicked() {
+                clear_detect_feedback = true;
+            }
+        });
+        ui.separator();
+    }
+    if clear_detect_feedback {
+        state.detect_feedback = None;
+    }
+
     if state.show_pbix_internals {
         egui::CollapsingHeader::new(format!("Estructura PBIX ({} entradas)", pbix_entries.len()))
             .default_open(true)
             .show(ui, |ui| {
                 for w in warnings {
-                    ui.colored_label(warn_color(ui), format!("⚠ {w}"));
+                    ui.colored_label(warn_color(ui), format!("Aviso: {w}"));
                 }
                 ui.horizontal_wrapped(|ui| {
                     for e in pbix_entries {
@@ -178,12 +213,12 @@ pub fn render_model_diagram(
         if state.relationships.is_empty() {
             ui.colored_label(
                 warn_color(ui),
-                "⚠ No hay relación entre las tablas del modelo. Usa '🔗 + Nueva relación' o haz clic derecho sobre una tabla.",
+                "Aviso: no hay relación entre las tablas del modelo. Usa '+ Nueva relación' o haz clic derecho sobre una tabla.",
             );
         } else if !unlinked.is_empty() {
             ui.colored_label(
                 warn_color(ui),
-                format!("⚠ Tablas sin relación: {}", unlinked.join(", ")),
+                format!("Aviso: tablas sin relación: {}", unlinked.join(", ")),
             );
         }
     }
@@ -311,43 +346,43 @@ pub fn render_model_diagram(
         }
 
         let mut show_menu = |ui: &mut egui::Ui| {
-            if ui.button("📐 Nueva medida (DAX)...").clicked() {
+            if ui.button("Nueva medida (DAX)...").clicked() {
                 action = Some(ModelAction::NewMeasure(t.name.to_string()));
                 ui.close_menu();
             }
-            if ui.button("➕ Nueva columna (DAX)...").clicked() {
+            if ui.button("Nueva columna (DAX)...").clicked() {
                 action = Some(ModelAction::NewColumn(t.name.to_string()));
                 ui.close_menu();
             }
-            if ui.button("📊 Nueva tabla (DAX)...").clicked() {
+            if ui.button("Nueva tabla (DAX)...").clicked() {
                 action = Some(ModelAction::NewTable(t.name.to_string()));
                 ui.close_menu();
             }
             ui.separator();
-            if ui.button("🔗 Nueva relación...").clicked() {
+            if ui.button("Nueva relación...").clicked() {
                 open_rel_from = Some(t.name.to_string());
                 ui.close_menu();
             }
             if t.row_count.is_some() {
-                if ui.button("📋 Ver datos").clicked() {
+                if ui.button("Ver datos").clicked() {
                     action = Some(ModelAction::ViewData(t.name.to_string()));
                     ui.close_menu();
                 }
-                if ui.button("💾 Exportar a CSV...").clicked() {
+                if ui.button("Exportar a CSV...").clicked() {
                     action = Some(ModelAction::ExportCsv(t.name.to_string()));
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("⚙ Editar consulta (Power Query)").clicked() {
+                if ui.button("Editar consulta (Power Query)").clicked() {
                     action = Some(ModelAction::EditQuery(t.name.to_string()));
                     ui.close_menu();
                 }
-                if ui.button("🔄 Actualizar datos").clicked() {
+                if ui.button("Actualizar datos").clicked() {
                     action = Some(ModelAction::RefreshQuery(t.name.to_string()));
                     ui.close_menu();
                 }
                 ui.separator();
-                if ui.button("🗑 Eliminar tabla").clicked() {
+                if ui.button("Eliminar tabla").clicked() {
                     action = Some(ModelAction::DeleteTable(t.name.to_string()));
                     ui.close_menu();
                 }
@@ -384,7 +419,7 @@ pub fn render_model_diagram(
         painter.text(
             header_rect.min + egui::vec2(10.0, 7.0),
             egui::Align2::LEFT_TOP,
-            format!("🗂 {}", t.name),
+            t.name,
             egui::FontId::proportional(13.5),
             egui::Color32::WHITE,
         );
@@ -445,6 +480,7 @@ pub fn render_model_diagram(
             .and_then(|t| t.columns.first().map(|c| c.0.clone()))
             .unwrap_or_default();
         state.new_rel_modal = Some(NewRelModal {
+            editing_index: None,
             from_table: from_t,
             from_col: c0,
             to_table: to_t,
@@ -453,12 +489,17 @@ pub fn render_model_diagram(
         });
     }
 
-    // Modal to create a new relationship
+    // Modal to create or edit a relationship
     if let Some(mut modal) = state.new_rel_modal.take() {
         let mut keep_open = true;
         let table_names: Vec<String> = tables.iter().map(|t| t.name.to_string()).collect();
+        let win_title = if modal.editing_index.is_some() {
+            "Editar relación entre tablas"
+        } else {
+            "Crear relación entre tablas"
+        };
 
-        egui::Window::new("Crear relación entre tablas")
+        egui::Window::new(win_title)
             .collapsible(false)
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.screen_rect().center())
@@ -556,12 +597,12 @@ pub fn render_model_diagram(
                         if matches == 0 {
                             ui.colored_label(
                                 warn_color(ui),
-                                "⚠ Advertencia: no hay relación (0 valores coincidentes) entre estas columnas.",
+                                "Advertencia: no hay relación (0 valores coincidentes) entre estas columnas.",
                             );
                         } else {
                             ui.colored_label(
                                 ok_color(ui),
-                                format!("✔ {matches} coincidencias encontradas entre columnas."),
+                                format!("OK: {matches} coincidencias encontradas entre columnas."),
                             );
                         }
                     }
@@ -571,15 +612,27 @@ pub fn render_model_diagram(
                 let valid = modal.from_table != modal.to_table
                     && !modal.from_col.is_empty()
                     && !modal.to_col.is_empty();
+                let btn_label = if modal.editing_index.is_some() {
+                    "Guardar"
+                } else {
+                    "Crear"
+                };
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(valid, egui::Button::new("Crear")).clicked() {
-                        state.relationships.push(Relationship {
+                    if ui.add_enabled(valid, egui::Button::new(btn_label)).clicked() {
+                        let rel = Relationship {
                             from_table: modal.from_table.clone(),
                             from_col: modal.from_col.clone(),
                             to_table: modal.to_table.clone(),
                             to_col: modal.to_col.clone(),
                             cardinality: modal.cardinality,
-                        });
+                        };
+                        if let Some(idx) = modal.editing_index {
+                            if idx < state.relationships.len() {
+                                state.relationships[idx] = rel;
+                            }
+                        } else {
+                            state.relationships.push(rel);
+                        }
                         keep_open = false;
                     }
                     if ui.button("Cancelar").clicked() {

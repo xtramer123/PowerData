@@ -97,6 +97,10 @@ pub enum SourceSpec {
     Excel { path: PathBuf, sheet: String },
     Json { path: PathBuf },
     Manual { text: String },
+    Database {
+        credentials: crate::data::db::DbCredentials,
+        query: crate::data::db::DbQueryMode,
+    },
 }
 
 impl SourceSpec {
@@ -106,6 +110,9 @@ impl SourceSpec {
             SourceSpec::Excel { path, sheet } => load_excel_sheet(path, sheet),
             SourceSpec::Json { path } => load_json(path),
             SourceSpec::Manual { text } => Ok(parse_pasted_text(text, "Tabla")),
+            SourceSpec::Database { credentials, query } => {
+                crate::data::db::load_source(credentials, query)
+            }
         }
     }
 
@@ -133,6 +140,9 @@ impl SourceSpec {
                 path.display()
             ),
             SourceSpec::Manual { .. } => "= Table.FromRows(Json.Document(...))".to_string(),
+            SourceSpec::Database { credentials, query } => {
+                crate::data::db::m_code_for_db(&credentials.profile, query)
+            }
         }
     }
 }

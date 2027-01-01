@@ -5,21 +5,25 @@ use crate::data::import::{
     CsvOptions, Delimiter, SourceSpec, TextEncoding,
 };
 use crate::data::query::Query;
-use crate::data::table::Table;
+use crate::data::table::{Relationship, Table};
 use crate::data::transform::{initial_steps, looks_like_header_row};
+use crate::ui::db_dialog::DbDialog;
 use crate::ui::table_grid::render_table_grid;
 use eframe::egui;
 use std::path::PathBuf;
 
 pub struct ImportResult {
     pub queries: Vec<Query>,
+    pub relationships: Vec<Relationship>,
     pub open_editor: bool,
+    pub warning: Option<String>,
 }
 
 pub enum ImportDialog {
     Csv(CsvDialog),
     Excel(ExcelDialog),
     Manual(ManualDialog),
+    Database(Box<DbDialog>),
 }
 
 pub struct CsvDialog {
@@ -84,12 +88,17 @@ impl ImportDialog {
         })
     }
 
+    pub fn open_database() -> Self {
+        Self::Database(Box::new(DbDialog::new()))
+    }
+
     /// Renders the modal window. Returns `Some(None)` if cancelled, `Some(Some(res))` if loaded.
     pub fn show(&mut self, ctx: &egui::Context) -> Option<Option<ImportResult>> {
         match self {
             ImportDialog::Csv(d) => show_csv(ctx, d),
             ImportDialog::Excel(d) => show_excel(ctx, d),
             ImportDialog::Manual(d) => show_manual(ctx, d),
+            ImportDialog::Database(d) => d.show(ctx),
         }
     }
 }
@@ -182,7 +191,9 @@ fn show_csv(ctx: &egui::Context, d: &mut CsvDialog) -> Option<Option<ImportResul
                         );
                         outcome = Some(Some(ImportResult {
                             queries: vec![q],
+                            relationships: Vec::new(),
                             open_editor: false,
+                            warning: None,
                         }));
                     }
                 }
@@ -200,7 +211,9 @@ fn show_csv(ctx: &egui::Context, d: &mut CsvDialog) -> Option<Option<ImportResul
                         );
                         outcome = Some(Some(ImportResult {
                             queries: vec![q],
+                            relationships: Vec::new(),
                             open_editor: true,
+                            warning: None,
                         }));
                     }
                 }
@@ -240,7 +253,7 @@ fn show_excel(ctx: &egui::Context, d: &mut ExcelDialog) -> Option<Option<ImportR
                                 ui.horizontal(|ui| {
                                     ui.checkbox(&mut d.checked[i], "");
                                     if ui
-                                        .selectable_label(d.focused == i, format!("📄 {sheet}"))
+                                        .selectable_label(d.focused == i, sheet.as_str())
                                         .clicked()
                                     {
                                         d.focused = i;
@@ -277,7 +290,9 @@ fn show_excel(ctx: &egui::Context, d: &mut ExcelDialog) -> Option<Option<ImportR
                     if let Ok(queries) = load_checked_sheets(d) {
                         outcome = Some(Some(ImportResult {
                             queries,
+                            relationships: Vec::new(),
                             open_editor: false,
+                            warning: None,
                         }));
                     }
                 }
@@ -288,7 +303,9 @@ fn show_excel(ctx: &egui::Context, d: &mut ExcelDialog) -> Option<Option<ImportR
                     if let Ok(queries) = load_checked_sheets(d) {
                         outcome = Some(Some(ImportResult {
                             queries,
+                            relationships: Vec::new(),
                             open_editor: true,
+                            warning: None,
                         }));
                     }
                 }
@@ -370,7 +387,9 @@ fn show_manual(ctx: &egui::Context, d: &mut ManualDialog) -> Option<Option<Impor
                     );
                     outcome = Some(Some(ImportResult {
                         queries: vec![q],
+                        relationships: Vec::new(),
                         open_editor: false,
+                        warning: None,
                     }));
                 }
                 if ui
@@ -390,7 +409,9 @@ fn show_manual(ctx: &egui::Context, d: &mut ManualDialog) -> Option<Option<Impor
                     );
                     outcome = Some(Some(ImportResult {
                         queries: vec![q],
+                        relationships: Vec::new(),
                         open_editor: true,
+                        warning: None,
                     }));
                 }
                 if ui.button("Cancelar").clicked() {

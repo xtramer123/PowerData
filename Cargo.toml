@@ -15,6 +15,32 @@ encoding_rs = "0.8"
 csv = "1.4"
 calamine = { version = "0.40", features = ["dates"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "process"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+secrecy = "0.10"
+url = "2"
+rust_decimal = { version = "1", features = ["db-tokio-postgres"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots", "native-certs"] }
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "webpki-roots", "tls12", "client_ed25519", "chrono"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls-webpki-roots", "chrono", "rust_decimal"] }
+azure_core = "1.0"
+azure_identity = { version = "1.0", features = ["tokio"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
 rust_xlsxwriter = "0.90"
